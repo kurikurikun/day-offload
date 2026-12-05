@@ -229,6 +229,10 @@ final class Model: ObservableObject {
     /// Thumbnails + contact sheet after each offload.
     @Published var makeThumbnails: Bool { didSet { defaults.set(makeThumbnails, forKey: "makeThumbnails") } }
     @Published var lastSheets: [String] = []
+    /// A folder was chosen with Folder…, not a card: say "Whole folder", not "Whole card".
+    var sourceIsFolder: Bool { source.map { !Engine.isVolumeRoot($0.path) } ?? false }
+    var wholeName: String { sourceIsFolder ? "Whole folder" : "Whole card" }
+
     var scope: Scope {
         get { wholeCard ? .whole : useToday ? .today : .range }
         set {
@@ -380,7 +384,7 @@ final class Model: ObservableObject {
     }
 
     var rangeText: String {
-        if wholeCard { return "Whole card" }
+        if wholeCard { return wholeName }
         if useToday { return "Today · \(prettyDay(todayShootDay))" }
         let a = isoDay.string(from: rangeFrom), b = isoDay.string(from: rangeTo)
         return a == b ? prettyDay(a) : "\(prettyDay(min(a, b))) – \(prettyDay(max(a, b)))"
@@ -1098,7 +1102,7 @@ struct ArrivalNote: View {
                     Text("\(m.arrived ?? m.label) just went in").font(.headline)
                     Text(m.chosen.isEmpty ? "Tick the days to copy below."
                          : "\(fileCount(m.chosenFiles)) · \(gb(m.chosenBytes)) ready"
-                           + (m.wholeCard ? " — whole card" : " from " + m.chosen.map(\.day).sorted().map(prettyDay).joined(separator: ", ")))
+                           + (m.wholeCard ? " — " + m.wholeName.lowercased() : " from " + m.chosen.map(\.day).sorted().map(prettyDay).joined(separator: ", ")))
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -1177,9 +1181,9 @@ struct ContentView: View {
                         Picker("", selection: $m.scope) {
                             Text("Today").tag(Scope.today)
                             Text("Date range").tag(Scope.range)
-                            Text("Whole card").tag(Scope.whole)
+                            Text(m.wholeName).tag(Scope.whole)
                         }
-                        .help("Whole card copies every file into <drive>/<card>/ — for the office backup.")
+                        .help("Copies every file of the card (or chosen folder) into <drive>/<name>/ — for the office backup.")
                         .pickerStyle(.segmented).labelsHidden().fixedSize()
                         HStack(spacing: 6) {
                             Text("From")
@@ -1210,7 +1214,7 @@ struct ContentView: View {
                         Button { m.refreshVolumes() } label: { Image(systemName: "arrow.clockwise") }
                             .glassButton().buttonBorderShape(.circle)
                         Spacer()
-                        if m.source != nil && !m.running {
+                        if m.source != nil && !m.running && !m.sourceIsFolder {
                             Button("Not a card") { m.notACard() }
                                 .glassButton().controlSize(.small)
                                 .help("This is a backup drive, not a camera card. Don't offer it again.")

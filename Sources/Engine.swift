@@ -176,6 +176,12 @@ enum Engine {
         }
     }
 
+    /// A card is a volume's top folder (/Volumes/NAME); anything deeper is a folder.
+    static func isVolumeRoot(_ path: String) -> Bool {
+        let parts = (path as NSString).standardizingPath.split(separator: "/")
+        return parts.count == 2 && parts[0] == "Volumes"
+    }
+
     static func cardLabel(_ source: String) -> String {
         let n = (source as NSString).standardizingPath
         let last = (n as NSString).lastPathComponent
@@ -368,7 +374,7 @@ enum Engine {
         let label = a.one("label") ?? cardLabel(source)
         let all = indexCard(source, a.int("day-start-hour", 4))
         let items = whole ? all : all.filter { lo <= $0.day && $0.day <= hi }
-        let span = whole ? "whole card" : (lo == hi ? lo : "\(lo) to \(hi)")
+        let span = whole ? (isVolumeRoot(source) ? "whole card" : "whole folder") : (lo == hi ? lo : "\(lo) to \(hi)")
         if items.isEmpty {
             emit(["type": "error", "message": whole ? "No files on \(label)." : "No files on \(label) from \(span)."]); return 2
         }
@@ -418,7 +424,7 @@ enum Engine {
             return 0
         }
         if todo.isEmpty {
-            let sheets = a.flags.contains("no-thumbnails") ? [] : contactSheets(dests, items, root, label, whole, onlyMissing: true)
+            let sheets = a.flags.contains("no-thumbnails") ? [] : contactSheets(dests, items, root, label, whole, onlyMissing: true, wholeName: isVolumeRoot(source) ? "Whole card" : "Whole folder")
             emit(["type": "done", "copied": 0, "skipped": skipped, "failed": 0, "bytes": 0, "dests": allRoots,
                   "dry_run": false, "contact_sheets": sheets])
             return 0
@@ -468,7 +474,7 @@ enum Engine {
         }
 
         let bad = Set(failed.map(\.0))
-        let sheets = a.flags.contains("no-thumbnails") ? [] : contactSheets(dests, items, root, label, whole, onlyMissing: false)
+        let sheets = a.flags.contains("no-thumbnails") ? [] : contactSheets(dests, items, root, label, whole, onlyMissing: false, wholeName: isVolumeRoot(source) ? "Whole card" : "Whole folder")
         emit(["type": "done", "copied": todo.count - bad.count, "skipped": skipped, "failed": bad.count,
               "errors": Array(failed.map(\.1).prefix(20)), "bytes": total, "dests": allRoots, "dry_run": false,
               "contact_sheets": sheets])
@@ -478,7 +484,7 @@ enum Engine {
     /// Thumbnails + contact sheet for each card folder: made once on the first
     /// destination, then copied to the others. Returns the first destination's sheets.
     static func contactSheets(_ dests: [String], _ items: [Item], _ root: (String, String) -> String,
-                              _ label: String, _ whole: Bool, onlyMissing: Bool) -> [String] {
+                              _ label: String, _ whole: Bool, onlyMissing: Bool, wholeName: String = "Whole card") -> [String] {
         let days = Array(Set(items.map(\.day))).sorted()
         let firstRoots = whole ? [root(dests[0], days.first ?? "")] : days.map { root(dests[0], $0) }
         let todo = firstRoots.filter { !onlyMissing || !FileManager.default.fileExists(atPath: join($0, Thumbs.sheetName)) }
@@ -489,7 +495,7 @@ enum Engine {
         for r in firstRoots {
             let subtitle: String
             if whole {
-                subtitle = days.count == 1 ? prettyDay(days[0]) : "Whole card · \(prettyDay(days.first!)) – \(prettyDay(days.last!))"
+                subtitle = days.count == 1 ? prettyDay(days[0]) : "\(wholeName) · \(prettyDay(days.first!)) – \(prettyDay(days.last!))"
             } else {
                 subtitle = prettyDay((r as NSString).deletingLastPathComponent.components(separatedBy: "/").last ?? "")
             }
