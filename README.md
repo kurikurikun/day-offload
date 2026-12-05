@@ -30,6 +30,10 @@ Back at the office you back up each whole card — with Day Offload's **Whole ca
 
 ![Compare screen](docs/compare.png)
 
+## Nothing proprietary
+
+Day Offload copies with macOS's own built-in file functions (plain POSIX `open`/`read`/`write`) and opens the card **read-only**, so it can't change anything there. Every copy is checked with the industry-standard checksums pro offload tools use: **xxHash3-128** (the hash in ASC MHL, also used by Stow and others) and **MD5** from Apple's CryptoKit. The xxHash code is part of this repo, and `Tests/run.sh` checks it against the reference library's results before every release. Thumbnails use Apple's AVFoundation and Quick Look. It's all open source here, and releases are signed and notarized by Apple.
+
 ## Install
 
 1. Download **DayOffload.zip** from the [latest release](https://github.com/kurikurikun/day-offload/releases/latest), unzip, and drag **Day Offload.app** into Applications.
