@@ -251,6 +251,9 @@ final class Model: ObservableObject {
                 if let u = pickFolder("Choose the folder to copy", start: start) {
                     wholeCard = true
                     choose(u)
+                } else {
+                    // Cancelled: nothing changed, but redraw so the control shows the old choice again.
+                    DispatchQueue.main.async { self.objectWillChange.send() }
                 }
             }
         }
