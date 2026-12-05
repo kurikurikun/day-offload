@@ -198,7 +198,7 @@ struct CardResult: Identifiable {
 }
 
 /// Which footage a card offers: today's shoot day, a date range, or everything (office backup).
-enum Scope: Hashable { case today, range, whole }
+enum Scope: Hashable { case today, range, folder, whole }
 
 @MainActor
 final class Model: ObservableObject {
@@ -234,11 +234,33 @@ final class Model: ObservableObject {
     var wholeName: String { sourceIsFolder ? "Whole folder" : "Whole card" }
 
     var scope: Scope {
-        get { wholeCard ? .whole : useToday ? .today : .range }
+        get { wholeCard ? (sourceIsFolder ? .folder : .whole) : useToday ? .today : .range }
         set {
-            wholeCard = newValue == .whole
-            if newValue != .whole { useToday = newValue == .today }
+            switch newValue {
+            case .today, .range:
+                wholeCard = false
+                useToday = newValue == .today
+            case .whole:
+                wholeCard = true
+                // A folder was chosen: copy the whole card it's on.
+                if let s = source, sourceIsFolder, let vol = volumeRoot(s) { choose(vol) }
+            case .folder:
+                guard !sourceIsFolder else { wholeCard = true; return }
+                // A card (or nothing) is chosen: pick the folder, starting inside the card.
+                let start = source ?? URL(fileURLWithPath: "/Volumes")
+                if let u = pickFolder("Choose the folder to copy", start: start) {
+                    wholeCard = true
+                    choose(u)
+                }
+            }
         }
+    }
+
+    /// /Volumes/NAME for any path on a mounted drive.
+    func volumeRoot(_ url: URL) -> URL? {
+        let parts = url.standardizedFileURL.path.split(separator: "/")
+        guard parts.count >= 2, parts[0] == "Volumes" else { return nil }
+        return URL(fileURLWithPath: "/Volumes/\(parts[1])")
     }
     @Published var rangeFrom: Date { didSet { defaults.set(rangeFrom, forKey: "rangeFrom"); rangeEdited(); applyRange() } }
     @Published var rangeTo: Date { didSet { defaults.set(rangeTo, forKey: "rangeTo"); rangeEdited(); applyRange() } }
@@ -543,9 +565,10 @@ final class Model: ObservableObject {
         })
     }
 
-    func pickFolder(_ title: String) -> URL? {
+    func pickFolder(_ title: String, start: URL? = nil) -> URL? {
         let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false
         p.canCreateDirectories = true; p.message = title
+        if let start { p.directoryURL = start }
         return p.runModal() == .OK ? p.url : nil
     }
 
@@ -1177,14 +1200,15 @@ struct ContentView: View {
                         .toggleStyle(.checkbox).font(.caption).foregroundStyle(.secondary)
                         .disabled(!m.autoOn)
                         .help("Don't open Day Offload by itself — only ask when it's already open.")
+                    Picker("", selection: $m.scope) {
+                        Text("Today").tag(Scope.today)
+                        Text("Date range").tag(Scope.range)
+                        Text("Whole folder").tag(Scope.folder)
+                        Text("Whole card").tag(Scope.whole)
+                    }
+                    .help("Whole folder / Whole card copy every file into <drive>/<name>/ — Whole card is the office backup.")
+                    .pickerStyle(.segmented).labelsHidden().fixedSize()
                     HStack(spacing: 10) {
-                        Picker("", selection: $m.scope) {
-                            Text("Today").tag(Scope.today)
-                            Text("Date range").tag(Scope.range)
-                            Text(m.wholeName).tag(Scope.whole)
-                        }
-                        .help("Copies every file of the card (or chosen folder) into <drive>/<name>/ — for the office backup.")
-                        .pickerStyle(.segmented).labelsHidden().fixedSize()
                         HStack(spacing: 6) {
                             Text("From")
                             DatePicker("From", selection: $m.rangeFrom, displayedComponents: .date).labelsHidden()
