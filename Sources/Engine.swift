@@ -505,7 +505,7 @@ enum Engine {
                 for d in dests.dropFirst() {
                     let other = whole ? root(d, "") : join(join(d, (r as NSString).deletingLastPathComponent.components(separatedBy: "/").last ?? ""), label)
                     guard FileManager.default.fileExists(atPath: other) else { continue }
-                    for name in [Thumbs.folder, Thumbs.sheetName] {
+                    for name in [Thumbs.folder, Thumbs.sheetName, Thumbs.dataName] {
                         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
                         p.arguments = [join(r, name), join(other, name)]
                         try? p.run(); p.waitUntilExit()
@@ -620,7 +620,7 @@ enum Engine {
     static func walkFiles(_ root: String, skip: Set<String> = []) -> [(String, String, Int64)] {
         var out: [(String, String, Int64)] = []
         walk(root, skipDir: { p, n in n == "_verification" || n == Thumbs.folder || skip.contains(p) }) { p, n in
-            guard !ignorableFile(n), n != manifestName, n != Thumbs.sheetName, !n.hasSuffix(".partial"), let i = info(p) else { return }
+            guard !ignorableFile(n), n != manifestName, n != Thumbs.sheetName, n != Thumbs.dataName, !n.hasSuffix(".partial"), let i = info(p) else { return }
             out.append((p, n, i.size))
         }
         return out

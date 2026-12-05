@@ -13,6 +13,8 @@ import AppKit
 enum Thumbs {
     static let folder = "_thumbnails"
     static let sheetName = "_contact_sheet.html"
+    /// The same sheet as data, for uploading to Crew Book.
+    static let dataName = "_contact_sheet.json"
 
     static let videoExt: Set<String> = ["mp4", "mov", "mxf", "m4v", "mts", "m2ts", "insv", "avi", "360", "braw", "r3d", "crm"]
     static let rawVideoExt: Set<String> = ["braw", "r3d", "crm"]
@@ -64,6 +66,7 @@ enum Thumbs {
 
         let path = Engine.join(root, sheetName)
         try? html(card: card, subtitle: subtitle, clips: done).write(toFile: path, atomically: true, encoding: .utf8)
+        writeData(root: root, card: card, subtitle: subtitle, clips: done)
         return path
     }
 
@@ -71,7 +74,7 @@ enum Thumbs {
     static func collect(_ root: String) -> [Clip] {
         var files: [(rel: String, ext: String, size: Int64, time: Double, inProxy: Bool)] = []
         Engine.walk(root, skipDir: { _, n in n == folder || n == "_verification" }) { p, n in
-            guard !Engine.ignorableFile(n), n != Engine.manifestName, n != sheetName, !n.hasSuffix(".partial"),
+            guard !Engine.ignorableFile(n), n != Engine.manifestName, n != sheetName, n != dataName, !n.hasSuffix(".partial"),
                   let i = Engine.info(p) else { return }
             let rel = Engine.rel(p, root)
             let inProxy = rel.split(separator: "/").dropLast().contains { $0.lowercased() == "proxy" }
@@ -168,6 +171,47 @@ enum Thumbs {
         }
         _ = sem.wait(timeout: .now() + 15)
         return (duration, pixels)
+    }
+
+    // MARK: - Data (for Crew Book)
+
+    /// The folder a clip came from, as the contact sheet groups it (Proxy/ counts as its parent).
+    static func folderOf(_ c: Clip) -> String {
+        var d = (c.rel as NSString).deletingLastPathComponent
+        if (d as NSString).lastPathComponent.lowercased() == "proxy" { d = (d as NSString).deletingLastPathComponent }
+        return d
+    }
+
+    static func writeData(root: String, card: String, subtitle: String, clips: [Clip]) {
+        let iso = ISO8601DateFormatter()
+        let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"; day.locale = Locale(identifier: "en_US_POSIX")
+        let shown = clips.filter { $0.kind != .audio }
+        let times = clips.map(\.time).filter { $0 > 0 }
+        let sheet: [String: Any] = [
+            "dest": root, "card": card, "title": subtitle,
+            "kind": subtitle.hasPrefix("Whole") ? "whole" : "day",
+            "machine": Host.current().localizedName ?? "",
+            "shot_from": times.min().map { day.string(from: Date(timeIntervalSince1970: $0)) } ?? "",
+            "shot_to": times.max().map { day.string(from: Date(timeIntervalSince1970: $0)) } ?? "",
+            "clip_count": shown.count,
+            "video_count": clips.filter { $0.kind == .video }.count,
+            "still_count": clips.filter { $0.kind == .still }.count,
+            "audio_count": clips.filter { $0.kind == .audio }.count,
+            "total_bytes": clips.reduce(Int64(0)) { $0 + $1.size },
+            "runtime_sec": clips.compactMap { $0.kind == .video ? $0.duration : nil }.reduce(0, +),
+            "clips": shown.map { c -> [String: Any] in
+                var d: [String: Any] = ["folder": folderOf(c), "name": (c.rel as NSString).lastPathComponent, "rel": c.rel,
+                                        "kind": c.kind.rawValue, "time": iso.string(from: Date(timeIntervalSince1970: c.time)),
+                                        "size": c.size]
+                d["duration"] = c.duration ?? NSNull()
+                d["pixels"] = c.pixels ?? NSNull()
+                d["thumb"] = c.thumb.map { ($0 as NSString).lastPathComponent } ?? NSNull()
+                return d
+            },
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: sheet, options: [.prettyPrinted, .withoutEscapingSlashes]) {
+            try? data.write(to: URL(fileURLWithPath: Engine.join(root, dataName)))
+        }
     }
 
     // MARK: - Contact sheet

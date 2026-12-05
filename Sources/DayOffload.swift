@@ -612,6 +612,7 @@ final class Model: ObservableObject {
                               + (skipped > 0 ? ", \(skipped) were already offloaded." : "."))
                 }
                 record()
+                SheetUploader.shared.add(sheets: lastSheets)
                 processNext()
                 return
             }
@@ -1169,6 +1170,61 @@ struct ArrivalNote: View {
     }
 }
 
+/// "Upload contact sheets to Crew Book": set up once per Mac with an upload key.
+struct UploadRow: View {
+    @ObservedObject var up = SheetUploader.shared
+    @State private var adding = false
+    @State private var draft = ""
+    @State private var copied = false
+
+    var status: String {
+        if up.busy { return "Uploading contact sheets…" }
+        if up.waiting.isEmpty { return up.uploadedCount > 0 ? "All contact sheets uploaded." : "Contact sheets go up after each offload." }
+        return "\(up.waiting.count) contact sheet\(up.waiting.count == 1 ? "" : "s") waiting to upload" + (up.lastError != nil ? " — will retry when online." : ".")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if up.isSetUp {
+                HStack {
+                    Toggle("Upload contact sheets to Crew Book", isOn: $up.enabled).toggleStyle(.checkbox)
+                    Spacer()
+                    Link("Open Crew Book", destination: URL(string: "https://crew.move-ment.co")!)
+                }
+                .font(.caption)
+                if up.enabled {
+                    Text(status).font(.caption2).foregroundStyle(up.lastError != nil && !up.waiting.isEmpty ? .orange : .secondary)
+                }
+                HStack(spacing: 12) {
+                    Button(copied ? "Copied — paste it into Day Offload on the other Mac" : "Copy upload key for another Mac") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(up.keyText, forType: .string)
+                        copied = true
+                    }
+                    Button("Remove key") { up.enabled = false; up.keyText = "" }
+                }
+                .buttonStyle(.link).font(.caption2)
+            } else {
+                Button(adding ? "Cancel" : "Upload contact sheets to Crew Book…") { adding.toggle(); draft = "" }
+                    .buttonStyle(.link).font(.caption)
+                if adding {
+                    HStack {
+                        SecureField("Paste the upload key", text: $draft).textFieldStyle(.roundedBorder)
+                        Button("Save") { up.keyText = draft; if up.isSetUp { up.enabled = true; adding = false } }
+                            .disabled(draft.isEmpty)
+                    }
+                    if !draft.isEmpty && !draft.hasPrefix("cs1.") {
+                        Text("That doesn't look like an upload key (it starts with cs1.).").font(.caption2).foregroundStyle(.orange)
+                    } else {
+                        Text("Copy it from Day Offload on a Mac that's already set up (\"Copy upload key for another Mac\").")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject var m = Model()
     @StateObject var updates = UpdateChecker()
@@ -1264,6 +1320,7 @@ struct ContentView: View {
                     Toggle("Make thumbnails and a contact sheet", isOn: $m.makeThumbnails)
                         .toggleStyle(.checkbox).font(.caption).foregroundStyle(.secondary)
                         .help("After each offload: one picture per clip and a _contact_sheet.html page in the card's folder.")
+                    if m.makeThumbnails { UploadRow() }
                 }
 
                 actionArea
@@ -1298,7 +1355,7 @@ struct ContentView: View {
         .frame(width: 600)
         .frame(minHeight: 420, idealHeight: 820)
         .background(Backdrop())
-        .task { if !m.isDemo { updates.start() } }
+        .task { if !m.isDemo { updates.start(); SheetUploader.shared.start() } }
         .task {
             // Opened by the card watcher (or with cards already in): go straight to them.
             if m.autoOn && !m.isDemo { m.queueAllMounted() }
