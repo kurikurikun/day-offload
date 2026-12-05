@@ -2,7 +2,8 @@
 //
 // One thumbnail per clip (files sharing a name stem are one clip), made from
 // the verified copy on the backup drive — never from the card. RAW video that
-// macOS can't read (BRAW, R3D, CRM) uses its proxy when there is one. The
+// macOS can't read (BRAW, R3D, CRM) uses its proxy when there is one; MXF is
+// read by MXF.swift. The
 // contact sheet is a plain HTML page next to the footage, so it opens anywhere.
 
 import Foundation
@@ -148,6 +149,10 @@ enum Thumbs {
         var image: CGImage?
         gen.generateCGImageAsynchronously(for: t) { img, _, _ in image = img; sem.signal() }
         _ = sem.wait(timeout: .now() + 20)
+        // MXF (Canon XF-AVC, Sony XAVC…): macOS decodes the video but can't open the wrapper.
+        if image == nil, (src as NSString).pathExtension.lowercased() == "mxf" {
+            image = MXF.frame(src, at: min(10, dur / 2))
+        }
         return image
     }
 
@@ -170,6 +175,10 @@ enum Thumbs {
             sem.signal()
         }
         _ = sem.wait(timeout: .now() + 15)
+        if duration == nil, (src as NSString).pathExtension.lowercased() == "mxf" {
+            let m = MXF.info(src)
+            return (m.duration, pixels ?? m.pixels)
+        }
         return (duration, pixels)
     }
 
