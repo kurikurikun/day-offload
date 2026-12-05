@@ -9,6 +9,11 @@ struct DaySummary: Identifiable, Hashable {
     var id: String { day }
 }
 
+/// Open contact sheets in the default browser.
+func openSheets(_ paths: [String]) {
+    for p in paths where FileManager.default.fileExists(atPath: p) { NSWorkspace.shared.open(URL(fileURLWithPath: p)) }
+}
+
 func fileCount(_ n: Int) -> String { n == 1 ? "1 file" : "\(n) files" }
 
 func gb(_ b: Int64) -> String { String(format: "%.1f GB", Double(b) / 1e9) }
@@ -189,7 +194,11 @@ struct CardResult: Identifiable {
     let card: String, ok: Bool, text: String
     /// Grey note (nothing to do), not a success or a failure.
     var info = false
+    var sheets: [String] = []
 }
+
+/// Which footage a card offers: today's shoot day, a date range, or everything (office backup).
+enum Scope: Hashable { case today, range, whole }
 
 @MainActor
 final class Model: ObservableObject {
@@ -214,6 +223,18 @@ final class Model: ObservableObject {
     /// Today mode (default): whatever day it is when a card goes in. Off = the From/To range below.
     @Published var useToday: Bool {
         didSet { defaults.set(useToday, forKey: "useToday"); if useToday { syncToday() }; applyRange() }
+    }
+    /// Whole card: every file, into <drive>/<card>/ — the office backup.
+    @Published var wholeCard: Bool { didSet { defaults.set(wholeCard, forKey: "wholeCard"); applyRange() } }
+    /// Thumbnails + contact sheet after each offload.
+    @Published var makeThumbnails: Bool { didSet { defaults.set(makeThumbnails, forKey: "makeThumbnails") } }
+    @Published var lastSheets: [String] = []
+    var scope: Scope {
+        get { wholeCard ? .whole : useToday ? .today : .range }
+        set {
+            wholeCard = newValue == .whole
+            if newValue != .whole { useToday = newValue == .today }
+        }
     }
     @Published var rangeFrom: Date { didSet { defaults.set(rangeFrom, forKey: "rangeFrom"); rangeEdited(); applyRange() } }
     @Published var rangeTo: Date { didSet { defaults.set(rangeTo, forKey: "rangeTo"); rangeEdited(); applyRange() } }
@@ -286,6 +307,8 @@ final class Model: ObservableObject {
         dayStartHour = defaults.object(forKey: "dayStartHour") as? Int ?? 4
         dests = (defaults.stringArray(forKey: "dests") ?? []).map { URL(fileURLWithPath: $0) }
         autoOn = defaults.bool(forKey: "autoOn")
+        wholeCard = defaults.bool(forKey: "wholeCard")
+        makeThumbnails = defaults.object(forKey: "makeThumbnails") as? Bool ?? true
         useToday = defaults.object(forKey: "useToday") as? Bool ?? true
         rangeFrom = defaults.object(forKey: "rangeFrom") as? Date ?? Date()
         rangeTo = defaults.object(forKey: "rangeTo") as? Date ?? Date()
@@ -293,6 +316,12 @@ final class Model: ObservableObject {
         for d in dests { if let v = volumeOf(d) { markNotCard(v) } }
         syncToday()
         if isDemo { loadDemo() }
+        // Hidden test hook: `--card <folder>` starts with that card chosen.
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--card"), i + 1 < args.count {
+            let url = URL(fileURLWithPath: args[i + 1])
+            DispatchQueue.main.async { self.choose(url) }
+        }
     }
 
     /// `--demo` (hidden): made-up example data for README / website screenshots.
@@ -341,6 +370,7 @@ final class Model: ObservableObject {
     /// The exact folders this offload will write: <destination>/<shoot day>/<card name>/
     var plannedFolders: [String] {
         let card = label.isEmpty ? (source?.lastPathComponent ?? "CARD") : label
+        if wholeCard { return chosen.isEmpty ? [] : dests.map { "\($0.path)/\(card)/" } }
         return dests.flatMap { d in chosen.map(\.day).sorted().map { "\(d.path)/\($0)/\(card)/" } }
     }
     var chosenBytes: Int64 { chosen.map(\.bytes).reduce(0, +) }
@@ -350,6 +380,7 @@ final class Model: ObservableObject {
     }
 
     var rangeText: String {
+        if wholeCard { return "Whole card" }
         if useToday { return "Today · \(prettyDay(todayShootDay))" }
         let a = isoDay.string(from: rangeFrom), b = isoDay.string(from: rangeTo)
         return a == b ? prettyDay(a) : "\(prettyDay(min(a, b))) – \(prettyDay(max(a, b)))"
@@ -357,11 +388,12 @@ final class Model: ObservableObject {
 
     /// Tick exactly the card's days that fall inside the shoot dates.
     func applyRange() {
-        guard autoOn, !running else { return }
+        guard autoOn || wholeCard, !running else { return }
         selectedDays = Set(days.map(\.day).filter(inRange))
     }
 
     func inRange(_ day: String) -> Bool {
+        if wholeCard { return true }
         if useToday { return day == todayShootDay }
         let a = isoDay.string(from: rangeFrom), b = isoDay.string(from: rangeTo)
         return min(a, b) <= day && day <= max(a, b)
@@ -446,7 +478,7 @@ final class Model: ObservableObject {
     }
 
     func record() {
-        if let r = result { history.insert(CardResult(card: label, ok: r.ok, text: r.text), at: 0) }
+        if let r = result { history.insert(CardResult(card: label, ok: r.ok, text: r.text, sheets: lastSheets), at: 0) }
     }
 
     func run(_ args: [String], onEvent: @escaping ([String: Any]) -> Void, onExit: @escaping (Int32) -> Void) {
@@ -479,7 +511,7 @@ final class Model: ObservableObject {
             if e["type"] as? String == "scan", let list = e["days"] as? [[String: Any]] {
                 self.days = list.map { DaySummary(day: $0["day"] as! String, files: $0["files"] as! Int,
                                                   bytes: ($0["bytes"] as! NSNumber).int64Value) }.reversed()
-                if self.autoOn {
+                if self.autoOn || self.wholeCard {
                     self.applyRange()
                 } else {
                     self.selectedDays = Set(self.days.first.map { [$0.day] } ?? [])
@@ -491,7 +523,7 @@ final class Model: ObservableObject {
             self.scanning = false
             if auto {
                 NSApp.activate(ignoringOtherApps: true)
-                if self.selectedDays.isEmpty, self.useToday, let latest = self.days.map(\.day).max() {
+                if self.selectedDays.isEmpty, self.useToday, !self.wholeCard, let latest = self.days.map(\.day).max() {
                     // Offloading the morning after: no footage from today, so offer the card's latest day.
                     self.selectedDays = [latest]
                     self.todayFallbackDay = latest
@@ -533,8 +565,9 @@ final class Model: ObservableObject {
             }
         }
         if let s = start, let p = prev { blocks.append((s, p)) }
+        if wholeCard { blocks = [("", "")] }  // one run, every file on the card
 
-        running = true; progress = 0; result = nil; lastRoots = []
+        running = true; progress = 0; result = nil; lastRoots = []; lastSheets = []
         var copied = 0, skipped = 0, failed = 0, errors: [String] = []
         let total = blocks.count
 
@@ -552,8 +585,9 @@ final class Model: ObservableObject {
                 processNext()
                 return
             }
-            var args = ["copy", "--source", src.path, "--from", blocks[i].0, "--to", blocks[i].1,
-                        "--day-start-hour", String(dayStartHour)]
+            var args = ["copy", "--source", src.path, "--day-start-hour", String(dayStartHour)]
+            args += wholeCard ? ["--whole-card"] : ["--from", blocks[i].0, "--to", blocks[i].1]
+            if !makeThumbnails { args.append("--no-thumbnails") }
             if !label.isEmpty { args += ["--label", label] }
             for d in dests { args += ["--dest", d.path] }
             run(args, onEvent: { e in
@@ -565,10 +599,15 @@ final class Model: ObservableObject {
                 case "progress":
                     let d = (e["done"] as? NSNumber)?.doubleValue ?? 0, t = (e["total"] as? NSNumber)?.doubleValue ?? 1
                     self.progress = (Double(i) + d / t) / Double(total)
+                    if (e["phase"] as? String) == "thumbnails" {
+                        self.status = "Making thumbnails · \(e["file"] as? String ?? "")"
+                        break
+                    }
                     let phase = (e["phase"] as? String) == "verify" ? "Verifying" : "Copying"
                     let eta = (e["eta"] as? Int).map { " · \($0 / 60)m \($0 % 60)s left" } ?? ""
                     self.status = "\(phase) \(e["file"] as? String ?? "") · \(e["mbps"] ?? 0) MB/s\(eta)"
                 case "done":
+                    self.lastSheets += e["contact_sheets"] as? [String] ?? []
                     copied += e["copied"] as? Int ?? 0
                     skipped += e["skipped"] as? Int ?? 0
                     failed += e["failed"] as? Int ?? 0
@@ -869,8 +908,8 @@ struct CompareView: View {
             }
         }
 
-        Card(title: "Office backup (Stow)", symbol: "building.2", summary: m.officeDir?.lastPathComponent) {
-            Text("The folder holding the card folders Stow made — each has a _verification folder inside.")
+        Card(title: "Office backup", symbol: "building.2", summary: m.officeDir?.lastPathComponent) {
+            Text("The folder holding your whole-card backups — made with Day Offload's Whole card, or with Stow.")
                 .font(.caption).foregroundStyle(.secondary)
             if let o = m.officeDir { folderRow(o) { m.officeDir = nil } }
             Button { if let u = m.pickFolder("Choose the Stow backup folder") { m.officeDir = u } }
@@ -940,7 +979,7 @@ struct CompareView: View {
                             }
                         }
                         if !c.stow {
-                            Text("No Stow checksums here (copied another way) — both copies were read and compared.")
+                            Text("No checksum records here (copied another way) — both copies were read and compared.")
                                 .font(.caption).foregroundStyle(.secondary).padding(.leading, 24)
                         }
                         if let oc = c.officeCard, oc != c.card {
@@ -1058,8 +1097,8 @@ struct ArrivalNote: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(m.arrived ?? m.label) just went in").font(.headline)
                     Text(m.chosen.isEmpty ? "Tick the days to copy below."
-                         : "\(fileCount(m.chosenFiles)) · \(gb(m.chosenBytes)) ready from "
-                           + m.chosen.map(\.day).sorted().map(prettyDay).joined(separator: ", "))
+                         : "\(fileCount(m.chosenFiles)) · \(gb(m.chosenBytes)) ready"
+                           + (m.wholeCard ? " — whole card" : " from " + m.chosen.map(\.day).sorted().map(prettyDay).joined(separator: ", ")))
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -1135,10 +1174,12 @@ struct ContentView: View {
                         .disabled(!m.autoOn)
                         .help("Don't open Day Offload by itself — only ask when it's already open.")
                     HStack(spacing: 10) {
-                        Picker("", selection: $m.useToday) {
-                            Text("Today").tag(true)
-                            Text("Date range").tag(false)
+                        Picker("", selection: $m.scope) {
+                            Text("Today").tag(Scope.today)
+                            Text("Date range").tag(Scope.range)
+                            Text("Whole card").tag(Scope.whole)
                         }
+                        .help("Whole card copies every file into <drive>/<card>/ — for the office backup.")
                         .pickerStyle(.segmented).labelsHidden().fixedSize()
                         HStack(spacing: 6) {
                             Text("From")
@@ -1147,6 +1188,7 @@ struct ContentView: View {
                             DatePicker("to", selection: $m.rangeTo, displayedComponents: .date).labelsHidden()
                         }
                         .fixedSize()
+                        .opacity(m.wholeCard ? 0.35 : 1).disabled(m.wholeCard)
                         Spacer()
                     }
                     HStack {
@@ -1188,6 +1230,9 @@ struct ContentView: View {
                         }
                     }
                     PlannedFolders(m: m)
+                    Toggle("Make thumbnails and a contact sheet", isOn: $m.makeThumbnails)
+                        .toggleStyle(.checkbox).font(.caption).foregroundStyle(.secondary)
+                        .help("After each offload: one picture per clip and a _contact_sheet.html page in the card's folder.")
                 }
 
                 actionArea
@@ -1200,6 +1245,11 @@ struct ContentView: View {
                                     .foregroundStyle(h.info ? Color.secondary : h.ok ? Color.green : Color.red)
                                 Text(h.card).bold()
                                 Text(h.text).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                Spacer()
+                                if !h.sheets.isEmpty {
+                                    Button { openSheets(h.sheets) } label: { Label("Contact sheet", systemImage: "photo.on.rectangle") }
+                                        .glassButton().controlSize(.small)
+                                }
                             }
                         }
                     }
@@ -1283,6 +1333,7 @@ struct ContentView: View {
                 ForEach(m.days) { d in
                     let on = m.selectedDays.contains(d.day)
                     Button {
+                        guard !m.wholeCard else { return }  // whole card copies every day
                         if on { m.selectedDays.remove(d.day) } else { m.selectedDays.insert(d.day) }
                     } label: {
                         HStack {
@@ -1335,6 +1386,11 @@ struct ContentView: View {
                     .font(.title3).foregroundStyle(r.ok ? .green : .red)
                 Text(r.text).textSelection(.enabled)
                 Spacer()
+                if r.ok, !m.lastSheets.isEmpty {
+                    Button { openSheets(m.lastSheets) } label: {
+                        Label(m.lastSheets.count == 1 ? "Contact sheet" : "Contact sheets (\(m.lastSheets.count))", systemImage: "photo.on.rectangle")
+                    }.glassButton()
+                }
                 if r.ok, let first = m.lastRoots.first {
                     Button("Show in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: first)) }.glassButton()
                 }

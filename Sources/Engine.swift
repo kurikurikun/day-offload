@@ -26,6 +26,10 @@ enum Engine {
             case "scan": return try scan(&a)
             case "copy": return try copy(&a)
             case "compare": return try compare(&a)
+            case "thumbnails":  // contact sheet for a folder that's already been offloaded
+                guard let root = a.one("root") else { throw EngineError("Missing --root") }
+                let sheet = Thumbs.makeSheet(root: root, card: a.one("label") ?? cardLabel(root), subtitle: a.one("title") ?? "")
+                emit(["type": "done", "contact_sheets": sheet.map { [$0] } ?? []]); return sheet == nil ? 2 : 0
             default:
                 emit(["type": "error", "message": "Unknown command \(a.command)"]); return 9
             }
@@ -44,7 +48,7 @@ enum Engine {
             while let k = it.next() {
                 guard k.hasPrefix("--") else { continue }
                 let key = String(k.dropFirst(2))
-                if ["reread", "dry-run"].contains(key) { flags.insert(key); continue }
+                if ["reread", "dry-run", "whole-card", "no-thumbnails"].contains(key) { flags.insert(key); continue }
                 if let v = it.next() { values[key, default: []].append(v) }
             }
         }
@@ -355,19 +359,23 @@ enum Engine {
     // MARK: - Copy
 
     static func copy(_ a: inout Args) throws -> Int32 {
-        guard let source = a.one("source"), let lo = a.one("from") else { throw EngineError("Missing --source or --from") }
+        // --whole-card: every file on the card, into <dest>/<card>/ (the office backup).
+        let whole = a.flags.contains("whole-card")
+        guard let source = a.one("source"), whole || a.one("from") != nil else { throw EngineError("Missing --source or --from") }
         let dests = a.all("dest")
         guard !dests.isEmpty else { throw EngineError("Missing --dest") }
-        let hi = a.one("to") ?? lo
+        let lo = a.one("from") ?? "", hi = a.one("to") ?? lo
         let label = a.one("label") ?? cardLabel(source)
-        let items = indexCard(source, a.int("day-start-hour", 4)).filter { lo <= $0.day && $0.day <= hi }
-        let span = lo == hi ? lo : "\(lo) to \(hi)"
+        let all = indexCard(source, a.int("day-start-hour", 4))
+        let items = whole ? all : all.filter { lo <= $0.day && $0.day <= hi }
+        let span = whole ? "whole card" : (lo == hi ? lo : "\(lo) to \(hi)")
         if items.isEmpty {
-            emit(["type": "error", "message": "No files on \(label) from \(span)."]); return 2
+            emit(["type": "error", "message": whole ? "No files on \(label)." : "No files on \(label) from \(span)."]); return 2
         }
 
-        // Each shoot day gets its own folder: <dest>/<day>/<card>/<path on card>
-        func root(_ dest: String, _ day: String) -> String { join(join(dest, day), label) }
+        // Each shoot day gets its own folder: <dest>/<day>/<card>/<path on card>.
+        // A whole-card copy goes to <dest>/<card>/<path on card>.
+        func root(_ dest: String, _ day: String) -> String { whole ? join(dest, label) : join(join(dest, day), label) }
         var manifests: [String: [String: [String: String]]] = [:]
         func manifest(_ r: String) -> [String: [String: String]] {
             if let m = manifests[r] { return m }
@@ -405,9 +413,14 @@ enum Engine {
 
         emit(["type": "plan", "label": label, "span": span, "files": items.count, "to_copy": todo.count,
               "already_done": skipped, "bytes": total, "dests": allRoots])
-        if a.flags.contains("dry-run") || todo.isEmpty {
+        if a.flags.contains("dry-run") {
+            emit(["type": "done", "copied": 0, "skipped": skipped, "failed": 0, "bytes": 0, "dests": allRoots, "dry_run": true])
+            return 0
+        }
+        if todo.isEmpty {
+            let sheets = a.flags.contains("no-thumbnails") ? [] : contactSheets(dests, items, root, label, whole, onlyMissing: true)
             emit(["type": "done", "copied": 0, "skipped": skipped, "failed": 0, "bytes": 0, "dests": allRoots,
-                  "dry_run": a.flags.contains("dry-run")])
+                  "dry_run": false, "contact_sheets": sheets])
             return 0
         }
 
@@ -455,9 +468,55 @@ enum Engine {
         }
 
         let bad = Set(failed.map(\.0))
+        let sheets = a.flags.contains("no-thumbnails") ? [] : contactSheets(dests, items, root, label, whole, onlyMissing: false)
         emit(["type": "done", "copied": todo.count - bad.count, "skipped": skipped, "failed": bad.count,
-              "errors": Array(failed.map(\.1).prefix(20)), "bytes": total, "dests": allRoots, "dry_run": false])
+              "errors": Array(failed.map(\.1).prefix(20)), "bytes": total, "dests": allRoots, "dry_run": false,
+              "contact_sheets": sheets])
         return failed.isEmpty ? 0 : 1
+    }
+
+    /// Thumbnails + contact sheet for each card folder: made once on the first
+    /// destination, then copied to the others. Returns the first destination's sheets.
+    static func contactSheets(_ dests: [String], _ items: [Item], _ root: (String, String) -> String,
+                              _ label: String, _ whole: Bool, onlyMissing: Bool) -> [String] {
+        let days = Array(Set(items.map(\.day))).sorted()
+        let firstRoots = whole ? [root(dests[0], days.first ?? "")] : days.map { root(dests[0], $0) }
+        let todo = firstRoots.filter { !onlyMissing || !FileManager.default.fileExists(atPath: join($0, Thumbs.sheetName)) }
+        guard !todo.isEmpty else { return firstRoots.map { join($0, Thumbs.sheetName) } }
+        let clipCount = todo.reduce(0) { $0 + Thumbs.collect($1).count }
+        let prog = Progress(Int64(max(clipCount, 1)))
+        var sheets: [String] = []
+        for r in firstRoots {
+            let subtitle: String
+            if whole {
+                subtitle = days.count == 1 ? prettyDay(days[0]) : "Whole card · \(prettyDay(days.first!)) – \(prettyDay(days.last!))"
+            } else {
+                subtitle = prettyDay((r as NSString).deletingLastPathComponent.components(separatedBy: "/").last ?? "")
+            }
+            if todo.contains(r) {
+                guard let sheet = Thumbs.makeSheet(root: r, card: label, subtitle: subtitle, progress: prog) else { continue }
+                // Same pictures on every backup drive.
+                for d in dests.dropFirst() {
+                    let other = whole ? root(d, "") : join(join(d, (r as NSString).deletingLastPathComponent.components(separatedBy: "/").last ?? ""), label)
+                    guard FileManager.default.fileExists(atPath: other) else { continue }
+                    for name in [Thumbs.folder, Thumbs.sheetName] {
+                        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                        p.arguments = [join(r, name), join(other, name)]
+                        try? p.run(); p.waitUntilExit()
+                    }
+                }
+                sheets.append(sheet)
+            } else {
+                sheets.append(join(r, Thumbs.sheetName))
+            }
+        }
+        return sheets
+    }
+
+    static func prettyDay(_ iso: String) -> String {
+        guard let d = dayFormatter.date(from: iso) else { return iso }
+        let f = DateFormatter(); f.dateFormat = "EEE d MMM yyyy"; f.locale = Locale(identifier: "en_US_POSIX")
+        return f.string(from: d)
     }
 
     // MARK: - Compare
@@ -521,7 +580,7 @@ enum Engine {
                 return
             }
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: d) else { return }
-            for n in names.sorted() where !n.hasPrefix(".") && n != "_verification" {
+            for n in names.sorted() where !n.hasPrefix(".") && n != "_verification" && n != Thumbs.folder {
                 let p = join(d, n)
                 if isDir(p) { visit(p) }
             }
@@ -554,8 +613,8 @@ enum Engine {
 
     static func walkFiles(_ root: String, skip: Set<String> = []) -> [(String, String, Int64)] {
         var out: [(String, String, Int64)] = []
-        walk(root, skipDir: { p, n in n == "_verification" || skip.contains(p) }) { p, n in
-            guard !ignorableFile(n), n != manifestName, !n.hasSuffix(".partial"), let i = info(p) else { return }
+        walk(root, skipDir: { p, n in n == "_verification" || n == Thumbs.folder || skip.contains(p) }) { p, n in
+            guard !ignorableFile(n), n != manifestName, n != Thumbs.sheetName, !n.hasSuffix(".partial"), let i = info(p) else { return }
             out.append((p, n, i.size))
         }
         return out
@@ -573,15 +632,29 @@ enum Engine {
         var officeDirs: [String: String] = [:]
         var stowByName: [String: [(String, String, OfficeRow)]] = [:]  // "name|size"
         for (card, d, csvPath) in findStowCards(officeRoot) {
+            let key = office[card] == nil ? card : "\(card) (\(d))"
             var rows: [String: OfficeRow] = [:]
             for r in readCSV(csvPath) {
                 guard let f = r["file"], !ignorableRel(f), let size = Int64(r["size_bytes"] ?? "") else { continue }
                 let row = OfficeRow(size: size, xxh: (r["xxh3_128"] ?? "").lowercased(), path: join(d, f))
                 rows[f] = row
-                stowByName["\((f as NSString).lastPathComponent)|\(size)", default: []].append((card, f, row))
+                stowByName["\((f as NSString).lastPathComponent)|\(size)", default: []].append((key, f, row))
             }
-            let key = office[card] == nil ? card : "\(card) (\(d))"
             office[key] = rows; officeDirs[key] = d
+        }
+        // Day Offload office copies (whole-card or by day) carry the same xxHash3-128
+        // in their _offload_manifest.csv, so they're checked from the records too.
+        for (card, _, d) in findDayOffloads(officeRoot) {
+            let key = card  // a card offloaded on several days is one card
+            var rows = office[key] ?? [:]
+            for (f, r) in loadManifest(join(d, manifestName)) {
+                guard !ignorableRel(f), let size = Int64(r["size"] ?? ""), let x = r["xxh3_128"], !x.isEmpty else { continue }
+                let row = OfficeRow(size: size, xxh: x.lowercased(), path: join(d, f))
+                rows[f] = row
+                stowByName["\((f as NSString).lastPathComponent)|\(size)", default: []].append((key, f, row))
+            }
+            office[key] = rows
+            if officeDirs[key] == nil { officeDirs[key] = d }
         }
         let stowPaths = Set(office.values.flatMap { $0.values.map(\.path) })
         var looseByName: [String: [String]] = [:]
@@ -748,7 +821,7 @@ enum Engine {
                 : "RESULT: \(matched) of \(total) shoot files identical — \(realCount) problem(s) + \(proxyCount) proxy file(s) only on the shoot drive\n\n"
         for c in cards {
             let stow = c["stow"] as! Bool
-            t += "\(c["card"]!)  (\(stow ? "Stow checksums" : "no Stow checksums — both copies read"))\n"
+            t += "\(c["card"]!)  (\(stow ? "checked from checksum records" : "no checksum records — both copies read"))\n"
             t += "   office copy: \(c["office_dir"]!)\n"
             for sd in c["shoot_dirs"] as! [String] { t += "   shoot copy:  \(sd)\n" }
             t += "   \(c["match"]!)/\(c["files"]!) identical · \(c["different"]!) different · \(c["unreadable"]!) unreadable\n"

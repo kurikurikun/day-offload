@@ -13,15 +13,17 @@ On a shoot you keep recording on the same cards day after day and only format th
 - **Verified copies to every drive at once.** The card is read once and written to all destinations together. Then every copy is read back from the drive itself (cache bypassed) and checked against the card's checksum. Already-copied files are skipped, so offloading at lunch and again at wrap is safe.
 - **The card is only read.** Nothing on it is changed, renamed or deleted.
 - **Tidy folders.** `<drive>/<date>/<card>/…` with the card's own folder layout, plus a checksum record (`_offload_manifest.csv`, MD5 + xxHash3-128) in each.
+- **Thumbnails and a contact sheet.** After each offload, one picture per clip and a `_contact_sheet.html` page in the card's folder: clip name, time shot, length, resolution and size. Made from the verified copy, never the card; BRAW / R3D clips use their proxies. Open it with the **Contact sheet** button.
+- **Whole card, for the office backup.** Back at the office, choose **Whole card** to copy every file on the card into `<drive>/<card>/` — verified, with the same checksum records — instead of a separate tool.
 - **Knows cards from drives.** Camera cards (Blackmagic, Sony, Canon, RED, DJI, audio recorders …) are recognised; backup drives and disk images are ignored, and a **Not a card** button silences any drive for good.
 
 ![Offload screen](docs/offload.png)
 
 ## Check the shoot copies against the office backup
 
-Back at the office you back up each whole card with [Stow](https://www.lumirastudio.com). **Compare with office backup** then checks every file in your shoot folder — however it was copied — against the office copy:
+Back at the office you back up each whole card — with Day Offload's **Whole card**, or with [Stow](https://www.lumirastudio.com). **Compare with office backup** then checks every file in your shoot folder — however it was copied — against the office copy:
 
-- Day Offload copies are checked instantly: both apps record the same xxHash3-128 checksum, so nothing has to be read again.
+- Day Offload copies are checked instantly against Day Offload or Stow office copies: both record the same xxHash3-128 checksum, so nothing has to be read again.
 - Files copied with Finder, or office folders made without Stow, are read and compared.
 - You see, card by card, what's identical, what's different, and **exactly which files are on the shoot drive but missing from the office backup** — with Show in Finder buttons. Proxies made on the computer are listed separately.
 - Checksums are remembered, so running it again takes seconds.

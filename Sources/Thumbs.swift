@@ -1,0 +1,244 @@
+// Thumbnails and a contact sheet for an offloaded card folder.
+//
+// One thumbnail per clip (files sharing a name stem are one clip), made from
+// the verified copy on the backup drive — never from the card. RAW video that
+// macOS can't read (BRAW, R3D, CRM) uses its proxy when there is one. The
+// contact sheet is a plain HTML page next to the footage, so it opens anywhere.
+
+import Foundation
+import AVFoundation
+import QuickLookThumbnailing
+import AppKit
+
+enum Thumbs {
+    static let folder = "_thumbnails"
+    static let sheetName = "_contact_sheet.html"
+
+    static let videoExt: Set<String> = ["mp4", "mov", "mxf", "m4v", "mts", "m2ts", "insv", "avi", "360", "braw", "r3d", "crm"]
+    static let rawVideoExt: Set<String> = ["braw", "r3d", "crm"]
+    static let stillExt: Set<String> = ["jpg", "jpeg", "heic", "heif", "png", "arw", "cr2", "cr3", "nef", "raf", "dng", "rw2", "tif", "tiff"]
+    static let audioExt: Set<String> = ["wav", "mp3", "m4a", "aif", "aiff", "bwf"]
+
+    enum Kind: String { case video, still, audio }
+
+    struct Clip {
+        let stem: String
+        let rel: String          // the clip's main file, relative to the card folder
+        let kind: Kind
+        let size: Int64          // all files of the clip together
+        let time: Double         // earliest file time
+        var thumbSource: String  // the file the thumbnail is made from
+        var thumb: String?       // relative path of the JPEG, if one was made
+        var duration: Double?
+        var pixels: String?
+    }
+
+    /// Make thumbnails and the contact sheet for one card folder. Returns the
+    /// contact sheet's path, or nil if the folder holds no clips.
+    @discardableResult
+    static func makeSheet(root: String, card: String, subtitle: String, progress: Engine.Progress? = nil) -> String? {
+        let clips = collect(root)
+        guard !clips.isEmpty else { return nil }
+        let thumbDir = Engine.join(root, folder)
+        try? FileManager.default.createDirectory(atPath: thumbDir, withIntermediateDirectories: true)
+
+        var done: [Clip] = []
+        for var c in clips {
+            let src = Engine.join(root, c.thumbSource)
+            let out = Engine.join(thumbDir, safeName(c.stem) + ".jpg")
+            if c.kind != .audio {
+                if FileManager.default.fileExists(atPath: out) || makeThumb(src, out, video: c.kind == .video) {
+                    c.thumb = folder + "/" + safeName(c.stem) + ".jpg"
+                }
+            }
+            if c.kind != .still {
+                let m = mediaInfo(src)
+                c.duration = m.duration
+                c.pixels = m.pixels
+            }
+            done.append(c)
+            progress?.add(1, "thumbnails", c.stem)
+        }
+
+        let path = Engine.join(root, sheetName)
+        try? html(card: card, subtitle: subtitle, clips: done).write(toFile: path, atomically: true, encoding: .utf8)
+        return path
+    }
+
+    /// Group the folder's files into clips.
+    static func collect(_ root: String) -> [Clip] {
+        var files: [(rel: String, ext: String, size: Int64, time: Double, inProxy: Bool)] = []
+        Engine.walk(root, skipDir: { _, n in n == folder || n == "_verification" }) { p, n in
+            guard !Engine.ignorableFile(n), n != Engine.manifestName, n != sheetName, !n.hasSuffix(".partial"),
+                  let i = Engine.info(p) else { return }
+            let rel = Engine.rel(p, root)
+            let inProxy = rel.split(separator: "/").dropLast().contains { $0.lowercased() == "proxy" }
+            // Modified time: copies keep the camera's, while their creation time is when we copied them.
+            files.append((rel, (n as NSString).pathExtension.lowercased(), i.size, i.mtime, inProxy))
+        }
+        var byStem: [String: [(rel: String, ext: String, size: Int64, time: Double, inProxy: Bool)]] = [:]
+        for f in files { byStem[Engine.stem((f.rel as NSString).lastPathComponent), default: []].append(f) }
+
+        var clips: [Clip] = []
+        for (stem, fs) in byStem {
+            func pick(_ exts: Set<String>, proxy: Bool) -> String? {
+                fs.filter { exts.contains($0.ext) && $0.inProxy == proxy }.map(\.rel).sorted().first
+            }
+            let kind: Kind, main: String
+            if let v = pick(videoExt, proxy: false) { kind = .video; main = v }
+            else if let s = pick(stillExt, proxy: false) { kind = .still; main = s }
+            else if let a = pick(audioExt, proxy: false) { kind = .audio; main = a }
+            else if let v = pick(videoExt, proxy: true) { kind = .video; main = v }
+            else { continue }  // sidecars, metadata, thumbnails the camera made…
+            var source = main
+            if kind == .video, rawVideoExt.contains((main as NSString).pathExtension.lowercased()),
+               let proxy = fs.filter({ $0.inProxy && videoExt.contains($0.ext) && !rawVideoExt.contains($0.ext) }).map(\.rel).first {
+                source = proxy
+            }
+            clips.append(Clip(stem: stem, rel: main, kind: kind, size: fs.reduce(0) { $0 + $1.size },
+                              time: fs.map(\.time).min() ?? 0, thumbSource: source))
+        }
+        return clips.sorted { ($0.time, $0.rel) < ($1.time, $1.rel) }
+    }
+
+    static func safeName(_ s: String) -> String {
+        String(s.map { "/:\\".contains($0) ? "_" : $0 })
+    }
+
+    // MARK: - Thumbnail
+
+    static func makeThumb(_ src: String, _ out: String, video: Bool) -> Bool {
+        if let img = quickLook(src) ?? (video ? frame(src) : nil) {
+            return writeJPEG(img, out)
+        }
+        return false
+    }
+
+    /// Quick Look knows most formats (and BRAW too, when Blackmagic's plug-in is installed).
+    static func quickLook(_ src: String) -> CGImage? {
+        let req = QLThumbnailGenerator.Request(fileAt: URL(fileURLWithPath: src), size: CGSize(width: 480, height: 270),
+                                               scale: 1, representationTypes: .thumbnail)
+        let sem = DispatchSemaphore(value: 0)
+        var image: CGImage?
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: req) { rep, _ in
+            image = rep?.cgImage
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 20)
+        return image
+    }
+
+    /// A frame a little way in (the first frame is often black).
+    static func frame(_ src: String) -> CGImage? {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: src))
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 480, height: 270)
+        let dur = mediaInfo(src).duration ?? 0
+        let t = CMTime(seconds: min(1, dur * 0.1), preferredTimescale: 600)
+        let sem = DispatchSemaphore(value: 0)
+        var image: CGImage?
+        gen.generateCGImageAsynchronously(for: t) { img, _, _ in image = img; sem.signal() }
+        _ = sem.wait(timeout: .now() + 20)
+        return image
+    }
+
+    static func writeJPEG(_ img: CGImage, _ out: String) -> Bool {
+        guard let data = NSBitmapImageRep(cgImage: img).representation(using: .jpeg, properties: [.compressionFactor: 0.8])
+        else { return false }
+        return (try? data.write(to: URL(fileURLWithPath: out))) != nil
+    }
+
+    static func mediaInfo(_ src: String) -> (duration: Double?, pixels: String?) {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: src))
+        let sem = DispatchSemaphore(value: 0)
+        var duration: Double?, pixels: String?
+        Task {
+            if let d = try? await asset.load(.duration), d.isNumeric, d.seconds > 0 { duration = d.seconds }
+            if let track = try? await asset.loadTracks(withMediaType: .video).first,
+               let size = try? await track.load(.naturalSize), size.width > 0 {
+                pixels = "\(Int(size.width))×\(Int(size.height))"
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 15)
+        return (duration, pixels)
+    }
+
+    // MARK: - Contact sheet
+
+    static func esc(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    static func clock(_ s: Double) -> String {
+        let t = Int(s.rounded())
+        return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60) : String(format: "%d:%02d", t / 60, t % 60)
+    }
+
+    static func size(_ b: Int64) -> String {
+        b >= 1_000_000_000 ? String(format: "%.1f GB", Double(b) / 1e9)
+            : b < 1_000_000 ? "< 1 MB" : String(format: "%.0f MB", Double(b) / 1e6)
+    }
+
+    static func html(card: String, subtitle: String, clips: [Clip]) -> String {
+        let timeF = DateFormatter(); timeF.dateFormat = "MMM d, HH:mm"; timeF.locale = Locale(identifier: "en_US_POSIX")
+        let madeF = DateFormatter(); madeF.dateFormat = "yyyy-MM-dd HH:mm"
+        let total = clips.reduce(Int64(0)) { $0 + $1.size }
+        let runtime = clips.compactMap { $0.kind == .video ? $0.duration : nil }.reduce(0, +)
+        var counts: [String] = []
+        let v = clips.filter { $0.kind == .video }.count, s = clips.filter { $0.kind == .still }.count, a = clips.filter { $0.kind == .audio }.count
+        if v > 0 { counts.append("\(v) video\(v == 1 ? "" : "s")" + (runtime > 0 ? " (\(clock(runtime)))" : "")) }
+        if s > 0 { counts.append("\(s) still\(s == 1 ? "" : "s")") }
+        if a > 0 { counts.append("\(a) audio file\(a == 1 ? "" : "s")") }
+
+        let tiles = clips.map { c -> String in
+            let picture: String
+            if let t = c.thumb {
+                picture = "<img src=\"\(esc(t))\" loading=\"lazy\" alt=\"\">"
+            } else {
+                picture = "<div class=\"none\">\(c.kind == .audio ? "♪" : "no preview")</div>"
+            }
+            var facts = [timeF.string(from: Date(timeIntervalSince1970: c.time))]
+            if let d = c.duration { facts.append(clock(d)) }
+            if let p = c.pixels { facts.append(p) }
+            facts.append(size(c.size))
+            let badge = c.duration.map { "<span class=\"dur\">\(clock($0))</span>" } ?? ""
+            return """
+            <figure><div class="pic">\(picture)\(badge)</div>
+            <figcaption><b title="\(esc(c.rel))">\(esc((c.rel as NSString).lastPathComponent))</b><span>\(esc(facts.joined(separator: " · ")))</span></figcaption></figure>
+            """
+        }.joined(separator: "\n")
+
+        return """
+        <!DOCTYPE html>
+        <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>\(esc(card)) — \(esc(subtitle))</title>
+        <style>
+        :root { color-scheme: light dark; --bg:#f6f6f4; --fg:#1d1d1f; --mute:#6e6e73; --card:#fff; --line:#e3e3e0; }
+        @media (prefers-color-scheme: dark) { :root { --bg:#161618; --fg:#f2f2f2; --mute:#9a9aa0; --card:#222225; --line:#333336; } }
+        body { margin:0; padding:28px; background:var(--bg); color:var(--fg); font:14px/1.4 -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif; }
+        header { margin-bottom:22px; }
+        h1 { margin:0; font-size:26px; }
+        header p { margin:4px 0 0; color:var(--mute); }
+        main { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:14px; }
+        figure { margin:0; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+        .pic { position:relative; aspect-ratio:16/9; background:#000; }
+        .pic img { width:100%; height:100%; object-fit:contain; display:block; }
+        .none { height:100%; display:grid; place-items:center; color:#888; font-size:22px; background:var(--line); }
+        .dur { position:absolute; right:6px; bottom:6px; background:rgba(0,0,0,.65); color:#fff; font-size:12px; padding:1px 6px; border-radius:4px; }
+        figcaption { padding:8px 10px 10px; display:grid; gap:2px; }
+        figcaption b { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        figcaption span { color:var(--mute); font-size:12px; }
+        footer { margin-top:24px; color:var(--mute); font-size:12px; }
+        </style></head><body>
+        <header><h1>\(esc(card))</h1><p>\(esc(subtitle)) · \(esc(counts.joined(separator: ", "))) · \(size(total))</p></header>
+        <main>
+        \(tiles)
+        </main>
+        <footer>Made by Day Offload on \(madeF.string(from: Date())). Thumbnails come from the verified copies in this folder.</footer>
+        </body></html>
+        """
+    }
+}

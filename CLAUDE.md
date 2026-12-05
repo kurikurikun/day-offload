@@ -8,7 +8,7 @@ Mac app: offload only chosen shoot days from a camera card (never the whole card
 - `./make-app.sh` — universal release: runs `Tests/run.sh`, builds arm64 + x86_64, signs with Developer ID, notarizes (keychain profile `peripheralspeed-notary`, override `NOTARY_PROFILE`), staples, gates on `spctl`, writes `build/DayOffload-<v>.zip` and `build/DayOffload.zip`. Stages in /tmp (iCloud re-stamps xattrs). Dev zip: `ALLOW_ADHOC=1`.
 - `./Tests/run.sh` — XXH3-128 vs reference vectors (`Tests/xxh3_vectors.txt`, from python-xxhash 4.0.1 on a fixed LCG byte stream).
 - `./Icon/make.sh` — regenerates `Icon/AppIcon.icns` + `docs/icon.png`.
-- Hidden flags: `--engine <scan|copy|compare> …` (the engine, see below), `--mount-check` (launchd helper), `--demo [sheet|compare]` (made-up data for screenshots — run a copy with another bundle id so real settings are untouched).
+- Hidden flags: `--engine <scan|copy|compare> …` (the engine, see below), `--mount-check` (launchd helper), `--demo [sheet|compare]` (made-up data for screenshots — run a copy with another bundle id so real settings are untouched), `--card <folder>` (start with that card chosen — for testing, since the system folder picker can't be driven in the background).
 
 ## Release
 
@@ -20,6 +20,8 @@ On the Mac with the Developer ID cert (Chris's M1 Mac mini), one command:
 - `DayOffload.swift` — SwiftUI app (Model + views). Runs the engine as a child process of the same binary (`--engine …`) and reads JSON-line events (`scan`, `plan`, `progress`, `done`, `compare_plan`, `compare_done`, `error`), so the UI never blocks and Cancel = terminate.
 - `Engine.swift` — scan / copy / compare. Ported 1:1 from the original Python engine (kept out of the repo); outputs and the manifest/cache file formats are identical, and both engines were diffed against each other.
 - `Update.swift` — checks GitHub `releases/latest` on launch + daily; "update now" downloads `DayOffload.zip`, installs only if signed by team PNDN4CQY5T (SecRequirement), swaps via a detached shell after quit, relaunches. Disabled while a copy runs. Test hook: `--install-update` (run on a copy with a lower version, never on /Applications).
+- `Thumbs.swift` — after each copy (and `--engine thumbnails --root <folder>` for old ones): one JPEG per clip (name stem) in `_thumbnails/`, plus `_contact_sheet.html`. Quick Look first, AVAssetImageGenerator fallback; BRAW/R3D/CRM use their `Proxy/` file. Made from the first destination, then ditto'd to the others. Times = file mtime (copies keep the camera's mtime; their birthtime is the copy time). `--no-thumbnails` turns it off. Compare and manifests ignore `_thumbnails/` and the sheet.
+- Whole card (`--whole-card`): every file into `<dest>/<card>/` (no date folder) — the office backup that replaces Stow. Compare reads office `_offload_manifest.csv` records exactly like Stow's `checksums.csv`.
 - `XXH3.swift` — streaming XXH3-128 (the hash Stow / ASC-MHL v2 use). ~8 GB/s.
 - Card detection (`looksLikeCard`) runs off the main thread with a 3 s budget: a pending macOS removable-volume permission prompt blocks `open()` and used to freeze the window.
 - launchd agent `co.move-ment.dayoffload.cardwatch` (StartOnMount) runs `--mount-check`, which opens the app only if a camera card is mounted and the app isn't running.
