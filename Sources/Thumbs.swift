@@ -44,6 +44,8 @@ enum Thumbs {
 
         var done: [Clip] = []
         for var c in clips {
+            // Sound files are counted in the header but get no tile.
+            guard c.kind != .audio else { done.append(c); continue }
             let src = Engine.join(root, c.thumbSource)
             let out = Engine.join(thumbDir, safeName(c.stem) + ".jpg")
             if c.kind != .audio {
@@ -51,7 +53,7 @@ enum Thumbs {
                     c.thumb = folder + "/" + safeName(c.stem) + ".jpg"
                 }
             }
-            if c.kind != .still {
+            if c.kind == .video {
                 let m = mediaInfo(src)
                 c.duration = m.duration
                 c.pixels = m.pixels
@@ -108,7 +110,8 @@ enum Thumbs {
     // MARK: - Thumbnail
 
     static func makeThumb(_ src: String, _ out: String, video: Bool) -> Bool {
-        if let img = quickLook(src) ?? (video ? frame(src) : nil) {
+        // Video: a frame 10 s in (the start is often black or a slate); Quick Look as a backup.
+        if let img = (video ? frame(src) : nil) ?? quickLook(src) {
             return writeJPEG(img, out)
         }
         return false
@@ -128,14 +131,16 @@ enum Thumbs {
         return image
     }
 
-    /// A frame a little way in (the first frame is often black).
+    /// A frame 10 seconds in, or the middle of a clip shorter than 20 seconds.
     static func frame(_ src: String) -> CGImage? {
         let asset = AVURLAsset(url: URL(fileURLWithPath: src))
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 480, height: 270)
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
         let dur = mediaInfo(src).duration ?? 0
-        let t = CMTime(seconds: min(1, dur * 0.1), preferredTimescale: 600)
+        let t = CMTime(seconds: min(10, dur / 2), preferredTimescale: 600)
         let sem = DispatchSemaphore(value: 0)
         var image: CGImage?
         gen.generateCGImageAsynchronously(for: t) { img, _, _ in image = img; sem.signal() }
@@ -191,14 +196,24 @@ enum Thumbs {
         let v = clips.filter { $0.kind == .video }.count, s = clips.filter { $0.kind == .still }.count, a = clips.filter { $0.kind == .audio }.count
         if v > 0 { counts.append("\(v) video\(v == 1 ? "" : "s")" + (runtime > 0 ? " (\(clock(runtime)))" : "")) }
         if s > 0 { counts.append("\(s) still\(s == 1 ? "" : "s")") }
-        if a > 0 { counts.append("\(a) audio file\(a == 1 ? "" : "s")") }
+        if a > 0 { counts.append("\(a) audio file\(a == 1 ? "" : "s") (not shown)") }
 
-        let tiles = clips.map { c -> String in
+        // Group tiles by the folder each clip came from (a Proxy/ folder counts as its parent).
+        func folderOf(_ c: Clip) -> String {
+            var d = (c.rel as NSString).deletingLastPathComponent
+            if (d as NSString).lastPathComponent.lowercased() == "proxy" { d = (d as NSString).deletingLastPathComponent }
+            return d
+        }
+        let shown = clips.filter { $0.kind != .audio }
+        let groups = Dictionary(grouping: shown, by: folderOf)
+        let order = groups.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+
+        func tile(_ c: Clip) -> String {
             let picture: String
             if let t = c.thumb {
                 picture = "<img src=\"\(esc(t))\" loading=\"lazy\" alt=\"\">"
             } else {
-                picture = "<div class=\"none\">\(c.kind == .audio ? "♪" : "no preview")</div>"
+                picture = "<div class=\"none\">no preview</div>"
             }
             var facts = [timeF.string(from: Date(timeIntervalSince1970: c.time))]
             if let d = c.duration { facts.append(clock(d)) }
@@ -208,6 +223,22 @@ enum Thumbs {
             return """
             <figure><div class="pic">\(picture)\(badge)</div>
             <figcaption><b title="\(esc(c.rel))">\(esc((c.rel as NSString).lastPathComponent))</b><span>\(esc(facts.joined(separator: " · ")))</span></figcaption></figure>
+            """
+        }
+
+        let sections = order.map { dir -> String in
+            let cs = groups[dir]!.sorted { ($0.time, $0.rel) < ($1.time, $1.rel) }
+            let bytes = cs.reduce(Int64(0)) { $0 + $1.size }
+            let run = cs.compactMap { $0.kind == .video ? $0.duration : nil }.reduce(0, +)
+            var facts = ["\(cs.count) clip\(cs.count == 1 ? "" : "s")"]
+            if run > 0 { facts.append(clock(run)) }
+            facts.append(size(bytes))
+            let title = dir.isEmpty ? card : dir
+            return """
+            <section><h2><span class="folder">📁</span> \(esc(title)) <small>\(esc(facts.joined(separator: " · ")))</small></h2>
+            <div class="grid">
+            \(cs.map(tile).joined(separator: "\n"))
+            </div></section>
             """
         }.joined(separator: "\n")
 
@@ -222,7 +253,11 @@ enum Thumbs {
         header { margin-bottom:22px; }
         h1 { margin:0; font-size:26px; }
         header p { margin:4px 0 0; color:var(--mute); }
-        main { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:14px; }
+        section { margin-bottom:26px; }
+        h2 { font-size:16px; margin:0 0 10px; padding-bottom:6px; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+        h2 small { font-weight:400; color:var(--mute); font-size:13px; margin-left:6px; }
+        .folder { font-size:14px; }
+        .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:14px; }
         figure { margin:0; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
         .pic { position:relative; aspect-ratio:16/9; background:#000; }
         .pic img { width:100%; height:100%; object-fit:contain; display:block; }
@@ -235,7 +270,7 @@ enum Thumbs {
         </style></head><body>
         <header><h1>\(esc(card))</h1><p>\(esc(subtitle)) · \(esc(counts.joined(separator: ", "))) · \(size(total))</p></header>
         <main>
-        \(tiles)
+        \(sections)
         </main>
         <footer>Made by Day Offload on \(madeF.string(from: Date())). Thumbnails come from the verified copies in this folder.</footer>
         </body></html>
