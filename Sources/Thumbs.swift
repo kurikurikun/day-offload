@@ -173,6 +173,21 @@ enum Thumbs {
         return (duration, pixels)
     }
 
+    /// The contact sheet as one file: thumbnails built in as data, so it opens anywhere on its own.
+    static func selfContained(_ htmlPath: String) -> String? {
+        guard var page = try? String(contentsOfFile: htmlPath, encoding: .utf8) else { return nil }
+        let dir = (htmlPath as NSString).deletingLastPathComponent
+        let pattern = try! NSRegularExpression(pattern: #"src="(_thumbnails/[^"]+)""#)
+        for m in pattern.matches(in: page, range: NSRange(page.startIndex..., in: page)).reversed() {
+            guard let r = Range(m.range(at: 1), in: page) else { continue }
+            let rel = String(page[r]).replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&quot;", with: "\"")
+            guard let jpg = FileManager.default.contents(atPath: dir + "/" + rel) else { continue }
+            page.replaceSubrange(r, with: "data:image/jpeg;base64," + jpg.base64EncodedString())
+        }
+        return page.replacingOccurrences(of: "Thumbnails come from the verified copies in this folder.",
+                                         with: "Thumbnails come from the verified copies of the footage.")
+    }
+
     // MARK: - Data (for Crew Book)
 
     /// The folder a clip came from, as the contact sheet groups it (Proxy/ counts as its parent).

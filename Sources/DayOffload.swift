@@ -229,6 +229,24 @@ final class Model: ObservableObject {
     /// Thumbnails + contact sheet after each offload.
     @Published var makeThumbnails: Bool { didSet { defaults.set(makeThumbnails, forKey: "makeThumbnails") } }
     @Published var lastSheets: [String] = []
+    /// "Also save contact sheets to…": a folder (iCloud Drive, Dropbox…) that gets a self-contained copy of each sheet.
+    @Published var sheetFolder: URL? = UserDefaults.standard.string(forKey: "sheetFolder").map { URL(fileURLWithPath: $0) } {
+        didSet { UserDefaults.standard.set(sheetFolder?.path, forKey: "sheetFolder") }
+    }
+
+    /// One HTML file with the thumbnails built in, named "<date> <card>.html", for each new sheet.
+    func saveSheetCopies(_ sheets: [String]) {
+        guard let folder = sheetFolder, FileManager.default.fileExists(atPath: folder.path) else { return }
+        for html in sheets {
+            let dir = (html as NSString).deletingLastPathComponent
+            let card = (dir as NSString).lastPathComponent
+            let parent = ((dir as NSString).deletingLastPathComponent as NSString).lastPathComponent
+            let isDay = parent.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil
+            let name = Thumbs.safeName(isDay ? "\(parent) \(card)" : "\(card) (whole)") + ".html"
+            guard let page = Thumbs.selfContained(html) else { continue }
+            try? page.write(to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+    }
     /// A folder was chosen with Folder…, not a card: say "Whole folder", not "Whole card".
     var sourceIsFolder: Bool { source.map { !Engine.isVolumeRoot($0.path) } ?? false }
     var wholeName: String { sourceIsFolder ? "Whole folder" : "Whole card" }
@@ -613,6 +631,7 @@ final class Model: ObservableObject {
                 }
                 record()
                 SheetUploader.shared.add(sheets: lastSheets)
+                saveSheetCopies(lastSheets)
                 processNext()
                 return
             }
@@ -1205,7 +1224,8 @@ struct UploadRow: View {
                 }
                 .buttonStyle(.link).font(.caption2)
             } else {
-                Button(adding ? "Cancel" : "Upload contact sheets to Crew Book…") { adding.toggle(); draft = "" }
+                Button(adding ? "Cancel" : "Have an upload key?") { adding.toggle(); draft = "" }
+                    .help("For uploading contact sheets to a Crew Book site. Most people won't need this.")
                     .buttonStyle(.link).font(.caption)
                 if adding {
                     HStack {
@@ -1320,7 +1340,27 @@ struct ContentView: View {
                     Toggle("Make thumbnails and a contact sheet", isOn: $m.makeThumbnails)
                         .toggleStyle(.checkbox).font(.caption).foregroundStyle(.secondary)
                         .help("After each offload: one picture per clip and a _contact_sheet.html page in the card's folder.")
-                    if m.makeThumbnails { UploadRow() }
+                    if m.makeThumbnails {
+                        HStack(spacing: 8) {
+                            if let f = m.sheetFolder {
+                                Image(systemName: "icloud.and.arrow.up").foregroundStyle(.secondary)
+                                Text("Also saving contact sheets to “\(f.lastPathComponent)”").lineLimit(1).truncationMode(.middle)
+                                    .help(f.path)
+                                Button("Change") { if let u = m.pickFolder("Choose a folder in iCloud Drive, Dropbox or Google Drive", start: f) { m.sheetFolder = u } }
+                                    .buttonStyle(.link)
+                                Button { m.sheetFolder = nil } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless)
+                                    .help("Stop saving copies")
+                            } else {
+                                Button("Also save contact sheets to a folder…") {
+                                    if let u = m.pickFolder("Choose a folder in iCloud Drive, Dropbox or Google Drive — it then syncs online") { m.sheetFolder = u }
+                                }
+                                .buttonStyle(.link)
+                                .help("Each contact sheet is saved there as one HTML file with the pictures built in. Pick a folder in iCloud Drive, Dropbox or Google Drive to see them from anywhere.")
+                            }
+                        }
+                        .font(.caption)
+                        UploadRow()
+                    }
                 }
 
                 actionArea
