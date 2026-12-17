@@ -108,7 +108,11 @@ func mountCheck() {
     if NSRunningApplication.runningApplications(withBundleIdentifier: me).contains(where: { $0.processIdentifier != pid }) { return }
     let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
     let dests = savedDestinations()
-    guard vols.contains(where: { looksLikeCard($0, dests: dests) }) else { return }
+    guard vols.contains(where: { looksLikeCard($0, dests: dests) }) else {
+        // No card: a backup drive was plugged in while the app is closed — update its catalog entry.
+        catalogMountCheck(dests: dests)
+        return
+    }
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     open.arguments = [Bundle.main.bundlePath, "--args", "--check-cards"]
@@ -154,7 +158,7 @@ final class LineBuffer: @unchecked Sendable {
     }
 }
 
-enum Mode: String { case offload, compare }
+enum Mode: String { case offload, compare, drives }
 
 struct CompareCard: Identifiable {
     var id: String { card }
@@ -632,6 +636,7 @@ final class Model: ObservableObject {
                 record()
                 SheetUploader.shared.add(sheets: lastSheets)
                 saveSheetCopies(lastSheets)
+                DriveCatalog.shared.refresh(paths: dests)
                 processNext()
                 return
             }
@@ -1257,6 +1262,7 @@ struct ContentView: View {
                 Picker("", selection: $m.mode) {
                     Label("Offload", systemImage: "arrow.down.doc").tag(Mode.offload)
                     Label("Compare with office backup", systemImage: "checkmark.shield").tag(Mode.compare)
+                    Label("Drives", systemImage: "externaldrive").tag(Mode.drives)
                 }
                 .pickerStyle(.segmented).labelsHidden()
             }
@@ -1268,6 +1274,8 @@ struct ContentView: View {
 
                 if m.mode == .compare {
                     CompareView(m: m)
+                } else if m.mode == .drives {
+                    DrivesView(m: m)
                 } else {
 
                 if m.arrived != nil { ArrivalNote(m: m) }
@@ -1395,16 +1403,20 @@ struct ContentView: View {
         .frame(width: 600)
         .frame(minHeight: 420, idealHeight: 820)
         .background(Backdrop())
-        .task { if !m.isDemo { updates.start(); SheetUploader.shared.start() } }
+        .task { if !m.isDemo { updates.start(); SheetUploader.shared.start(); DriveCatalog.shared.start() } }
         .task {
             // Opened by the card watcher (or with cards already in): go straight to them.
             if m.autoOn && !m.isDemo { m.queueAllMounted() }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { n in
-            if let url = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL { m.cardMounted(url) }
+            if let url = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL {
+                m.cardMounted(url)
+                if !m.isDemo { DriveCatalog.shared.mounted(url) }
+            }
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { n in
             m.cardUnmounted(n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)
+            DriveCatalog.shared.unmounted(n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)
         }
     }
 

@@ -1,0 +1,681 @@
+// Drive catalog: remembers what is on every backup drive, so it can be searched
+// while the drive sits on a shelf. A drive is listed each time it is plugged in
+// (read-only, nothing is ever written to it) and after every offload to it.
+//
+// Storage: one pair of files per drive in the catalog folder (a synced folder —
+// iCloud Drive, Dropbox — so every Mac shares it; default Application Support):
+//   <volume UUID>.json        drive name, sizes, when it was listed, top folders
+//   <volume UUID>.list.lzfse  one line per file: path \t size \t mtime (unix s)
+// One file per drive means two Macs never write the same file at the same time.
+
+import SwiftUI
+import AppKit
+import DiskArbitration
+
+struct DriveFolder: Codable, Hashable {
+    var name: String
+    var files: Int
+    var bytes: Int64
+}
+
+struct DriveInfo: Codable, Identifiable, Hashable {
+    var uuid: String
+    var name: String
+    var capacity: Int64
+    var free: Int64
+    var files: Int
+    var bytes: Int64
+    var indexedAt: Date
+    var indexedOn: String
+    /// Top-level folders with their sizes.
+    var folders: [DriveFolder]
+    /// Folders holding a Day Offload contact sheet (drive-relative paths).
+    var sheets: [String]
+    var ignored: Bool?
+    var id: String { uuid }
+}
+
+struct CatalogHit: Identifiable {
+    let id = UUID()
+    let uuid: String
+    /// Drive-relative path of the file or folder.
+    let path: String
+    let isFolder: Bool
+    let files: Int
+    let bytes: Int64
+    let mtime: Date?
+    var name: String { (path as NSString).lastPathComponent }
+    var parent: String { (path as NSString).deletingLastPathComponent }
+}
+
+/// Plain functions that run off the main thread (indexing, loading, searching).
+enum CatalogIO {
+    static let defaultFolder = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Day Offload/Drive Catalog")
+
+    static var folder: URL {
+        if let p = UserDefaults.standard.string(forKey: "catalogFolder") { return URL(fileURLWithPath: p) }
+        return defaultFolder
+    }
+
+    static func infoURL(_ uuid: String, in f: URL = folder) -> URL { f.appendingPathComponent("\(uuid).json") }
+    static func listURL(_ uuid: String, in f: URL = folder) -> URL { f.appendingPathComponent("\(uuid).list.lzfse") }
+
+    static let encoder: JSONEncoder = {
+        let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.prettyPrinted, .sortedKeys]; return e
+    }()
+    static let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }()
+
+    static func loadAll(in f: URL = folder) -> [DriveInfo] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: f.path)) ?? []
+        return names.filter { $0.hasSuffix(".json") }.compactMap { n in
+            guard let d = try? Data(contentsOf: f.appendingPathComponent(n)) else { return nil }
+            return try? decoder.decode(DriveInfo.self, from: d)
+        }
+    }
+
+    static func save(_ info: DriveInfo, list: Data?) throws {
+        let f = folder
+        try FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
+        if let list {
+            let packed = try (list as NSData).compressed(using: .lzfse) as Data
+            try packed.write(to: listURL(info.uuid, in: f), options: .atomic)
+        }
+        try encoder.encode(info).write(to: infoURL(info.uuid, in: f), options: .atomic)
+    }
+
+    /// Mounted volume for a UUID, if that drive is plugged in now.
+    static func mounted(_ uuid: String) -> URL? {
+        let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeUUIDStringKey],
+                                                         options: [.skipHiddenVolumes]) ?? []
+        return vols.first { volumeID($0) == uuid }
+    }
+
+    static func isDiskImage(_ vol: URL) -> Bool {
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, vol as CFURL),
+              let desc = DADiskCopyDescription(disk) as? [String: Any] else { return false }
+        return (desc[kDADiskDescriptionDeviceModelKey as String] as? String)?.contains("Disk Image") == true
+    }
+
+    /// External, local, not a disk image, not a camera card.
+    static func shouldList(_ vol: URL, dests: [String]) -> Bool {
+        guard vol.path.hasPrefix("/Volumes/"), volumeID(vol) != nil else { return false }
+        let keys: Set<URLResourceKey> = [.volumeIsRootFileSystemKey, .volumeIsLocalKey, .volumeIsInternalKey]
+        guard let v = try? vol.resourceValues(forKeys: keys) else { return false }
+        if v.volumeIsRootFileSystem == true || v.volumeIsLocal == false || v.volumeIsInternal == true { return false }
+        if isDiskImage(vol) { return false }
+        return !looksLikeCard(vol, dests: dests)
+    }
+
+    /// Lists every file on the drive. Read-only. Hidden files, Day Offload thumbnails and
+    /// unfinished `.partial` copies are left out; app/library bundles count as one item.
+    /// Returns nil if the drive went away or `cancelled()` became true.
+    static func index(_ vol: URL, progress: (Int) -> Void, cancelled: () -> Bool) -> (DriveInfo, Data)? {
+        guard let uuid = volumeID(vol) else { return nil }
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .totalFileAllocatedSizeKey,
+                                      .contentModificationDateKey]
+        guard let e = FileManager.default.enumerator(at: vol, includingPropertiesForKeys: keys,
+                                                     options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                                                     errorHandler: { _, _ in true }) else { return nil }
+        let base = vol.standardizedFileURL.path
+        var out = Data(); out.reserveCapacity(4 << 20)
+        var files = 0, total: Int64 = 0
+        var top: [String: DriveFolder] = [:]
+        var sheets: [String] = []
+        let tab = UInt8(ascii: "\t"), nl = UInt8(ascii: "\n")
+
+        func rel(_ u: URL) -> String {
+            let p = u.standardizedFileURL.path
+            let r = p.hasPrefix(base + "/") ? String(p.dropFirst(base.count + 1)) : u.lastPathComponent
+            // HFS+ stores decomposed Unicode (e.g. Japanese dakuten): store composed so search matches what's typed.
+            return r.precomposedStringWithCanonicalMapping
+                .replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+        }
+        func packageSize(_ u: URL) -> Int64 {
+            var s: Int64 = 0
+            if let pe = FileManager.default.enumerator(at: u, includingPropertiesForKeys: [.fileSizeKey], options: [],
+                                                       errorHandler: { _, _ in true }) {
+                for case let f as URL in pe { s += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+            }
+            return s
+        }
+
+        for case let url as URL in e {
+            if files % 2000 == 0 {
+                if cancelled() || !FileManager.default.fileExists(atPath: base) { return nil }
+                progress(files)
+            }
+            let name = url.lastPathComponent
+            guard let v = try? url.resourceValues(forKeys: Set(keys)) else { continue }
+            let isPackage = v.isPackage == true
+            if v.isDirectory == true && !isPackage {
+                if name == "_thumbnails" { e.skipDescendants() }
+                continue
+            }
+            if name.hasSuffix(".partial") { continue }
+            let r = rel(url)
+            if name == "_contact_sheet.html" { sheets.append((r as NSString).deletingLastPathComponent) }
+            let size = isPackage ? packageSize(url) : Int64(v.fileSize ?? 0)
+            let mtime = Int64(v.contentModificationDate?.timeIntervalSince1970 ?? 0)
+            out.append(contentsOf: Array(r.utf8)); out.append(tab)
+            out.append(contentsOf: Array(String(size).utf8)); out.append(tab)
+            out.append(contentsOf: Array(String(mtime).utf8)); out.append(nl)
+            files += 1; total += size
+            let parts = r.split(separator: "/", maxSplits: 1)
+            let first = parts.count > 1 ? String(parts[0]) : "(top level files)"
+            top[first, default: DriveFolder(name: first, files: 0, bytes: 0)].files += 1
+            top[first]!.bytes += size
+        }
+        if cancelled() || !FileManager.default.fileExists(atPath: base) { return nil }
+        let rv = try? vol.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeLocalizedNameKey])
+        let info = DriveInfo(uuid: uuid, name: rv?.volumeLocalizedName ?? vol.lastPathComponent,
+                             capacity: Int64(rv?.volumeTotalCapacity ?? 0), free: Int64(rv?.volumeAvailableCapacity ?? 0),
+                             files: files, bytes: total, indexedAt: Date(), indexedOn: Host.current().localizedName ?? "",
+                             folders: top.values.sorted { $0.bytes > $1.bytes }, sheets: sheets.sorted(), ignored: nil)
+        return (info, out)
+    }
+
+    /// The decompressed list, plus a copy with A–Z folded to a–z (same byte offsets) for searching.
+    static func loadList(_ uuid: String) -> (raw: Data, lower: Data)? {
+        guard let packed = try? Data(contentsOf: listURL(uuid)),
+              let raw = try? (packed as NSData).decompressed(using: .lzfse) as Data else { return nil }
+        var lower = raw
+        lower.withUnsafeMutableBytes { (b: UnsafeMutableRawBufferPointer) in
+            for i in 0..<b.count where b[i] >= 65 && b[i] <= 90 { b[i] += 32 }
+        }
+        return (raw, lower)
+    }
+
+    static func fold(_ s: String) -> String {
+        String(s.precomposedStringWithCanonicalMapping.map { c in
+            c.isASCII ? Character(c.lowercased()) : c
+        })
+    }
+
+    /// Every file or folder whose path matches all the words. A file whose own name matches
+    /// is a file hit; otherwise the hit is the first folder on its path that makes the match,
+    /// and that folder's files are added up into one row.
+    static func search(_ query: String, uuid: String, list: (raw: Data, lower: Data), limit: Int) -> [CatalogHit] {
+        let words = query.split(separator: " ").map { fold(String($0)) }.filter { !$0.isEmpty }
+        guard let first = words.first else { return [] }
+        let firstBytes = Array(first.utf8)
+        var hits: [CatalogHit] = []
+        var folderIndex: [String: Int] = [:]
+        list.lower.withUnsafeBytes { (lo: UnsafeRawBufferPointer) in
+            list.raw.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let lb = lo.baseAddress, let rb = raw.baseAddress else { return }
+                let n = lo.count
+                var pos = 0
+                while pos < n {
+                    guard let m = firstBytes.withUnsafeBytes({ memmem(lb + pos, n - pos, $0.baseAddress!, $0.count) }) else { break }
+                    let at = lb.distance(to: UnsafeRawPointer(m))
+                    var s = at; while s > 0 && lo[s - 1] != 10 { s -= 1 }
+                    var end = at; while end < n && lo[end] != 10 { end += 1 }
+                    pos = end + 1
+                    guard let line = String(bytes: UnsafeRawBufferPointer(start: rb + s, count: end - s), encoding: .utf8) else { continue }
+                    let f = line.split(separator: "\t", omittingEmptySubsequences: false)
+                    guard f.count >= 3 else { continue }
+                    let path = String(f[0])
+                    let lowered = fold(path)
+                    guard words.allSatisfy({ lowered.contains($0) }) else { continue }
+                    let size = Int64(f[1]) ?? 0
+                    let mtime = Int64(f[2]).map { Date(timeIntervalSince1970: TimeInterval($0)) }
+                    // Shortest leading part of the path that contains every word.
+                    let comps = path.split(separator: "/").map(String.init)
+                    var k = comps.count
+                    var acc = ""
+                    for (i, c) in comps.enumerated() {
+                        acc += (i == 0 ? "" : "/") + fold(c)
+                        if words.allSatisfy({ acc.contains($0) }) { k = i + 1; break }
+                    }
+                    if k >= comps.count {
+                        if hits.count < limit {
+                            hits.append(CatalogHit(uuid: uuid, path: path, isFolder: false, files: 1, bytes: size, mtime: mtime))
+                        }
+                    } else {
+                        let folder = comps[0..<k].joined(separator: "/")
+                        if let i = folderIndex[folder] {
+                            let h = hits[i]
+                            hits[i] = CatalogHit(uuid: uuid, path: folder, isFolder: true, files: h.files + 1,
+                                                 bytes: h.bytes + size, mtime: max(h.mtime ?? .distantPast, mtime ?? .distantPast))
+                        } else if hits.count < limit {
+                            folderIndex[folder] = hits.count
+                            hits.append(CatalogHit(uuid: uuid, path: folder, isFolder: true, files: 1, bytes: size, mtime: mtime))
+                        }
+                    }
+                }
+            }
+        }
+        // Folders first (a project folder is usually what's being looked for), then files.
+        return hits.sorted { ($0.isFolder ? 0 : 1, $0.path) < ($1.isFolder ? 0 : 1, $1.path) }
+    }
+}
+
+/// Runs headless from the launchd mount helper: list backup drives that were just plugged
+/// in while the app is closed. Skips drives listed in the last 10 minutes.
+func catalogMountCheck(dests: [String]) {
+    guard UserDefaults.standard.object(forKey: "catalogAuto") as? Bool ?? true else { return }
+    let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
+    let known = Dictionary(CatalogIO.loadAll().map { ($0.uuid, $0) }, uniquingKeysWith: { a, _ in a })
+    for v in vols where CatalogIO.shouldList(v, dests: dests) {
+        guard let id = volumeID(v) else { continue }
+        if let k = known[id], k.ignored == true || Date().timeIntervalSince(k.indexedAt) < 600 { continue }
+        if let r = CatalogIO.index(v, progress: { _ in }, cancelled: { false }) {
+            try? CatalogIO.save(r.0, list: r.1)
+        }
+    }
+}
+
+@MainActor
+final class DriveCatalog: ObservableObject {
+    static let shared = DriveCatalog()
+
+    @Published var drives: [DriveInfo] = []
+    @Published var connected: Set<String> = []
+    /// Drive being listed now and how many files so far.
+    @Published var indexing: (name: String, files: Int)?
+    @Published var waiting: [URL] = []
+    @Published var lastError: String?
+
+    @Published var query = ""
+    @Published var hits: [String: [CatalogHit]] = [:]
+    @Published var searching = false
+
+    @Published var auto: Bool = UserDefaults.standard.object(forKey: "catalogAuto") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(auto, forKey: "catalogAuto") }
+    }
+    @Published var folder: URL = CatalogIO.folder
+
+    private var lists: [String: (at: Date, raw: Data, lower: Data)] = [:]
+    private var searchTask: Task<Void, Never>?
+    private var started = false
+
+    var visible: [DriveInfo] { drives.filter { $0.ignored != true }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
+    var ignoredDrives: [DriveInfo] { drives.filter { $0.ignored == true } }
+
+    func reload() {
+        let f = folder
+        Task {
+            let all = await Task.detached { CatalogIO.loadAll(in: f) }.value
+            self.drives = all
+            self.refreshConnected()
+        }
+    }
+
+    func refreshConnected() {
+        let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeUUIDStringKey],
+                                                         options: [.skipHiddenVolumes]) ?? []
+        connected = Set(vols.compactMap(volumeID))
+    }
+
+    /// At launch: list plugged-in drives that are new, or weren't listed in the last hour.
+    func start() {
+        guard !started else { return }
+        started = true
+        reload()
+        guard auto else { return }
+        let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
+        Task {
+            let all = await Task.detached { CatalogIO.loadAll() }.value
+            for v in vols {
+                if let id = volumeID(v), let k = all.first(where: { $0.uuid == id }),
+                   k.ignored == true || Date().timeIntervalSince(k.indexedAt) < 3600 { continue }
+                self.enqueue(v)
+            }
+        }
+    }
+
+    func mounted(_ vol: URL) {
+        refreshConnected()
+        if auto { enqueue(vol) }
+    }
+
+    func unmounted(_ vol: URL?) {
+        refreshConnected()
+        if let vol { waiting.removeAll { $0 == vol } }
+    }
+
+    /// After an offload: list the drives that were written to.
+    func refresh(paths: [URL]) {
+        guard auto else { return }
+        for p in paths { if let v = volumeOf(p) { enqueue(v, force: true) } }
+    }
+
+    /// Queue a drive for listing (checked off the main thread: only backup drives, not cards).
+    func enqueue(_ vol: URL, force: Bool = false) {
+        let dests = savedDestinations()
+        let ignored = Set(drives.filter { $0.ignored == true }.map(\.uuid))
+        Task {
+            let ok = await Task.detached { CatalogIO.shouldList(vol, dests: dests) }.value
+            guard ok, let id = volumeID(vol), force || !ignored.contains(id) else { return }
+            if !self.waiting.contains(vol) { self.waiting.append(vol) }
+            self.next()
+        }
+    }
+
+    func rescan(_ d: DriveInfo) {
+        guard let v = CatalogIO.mounted(d.uuid) else { return }
+        enqueue(v, force: true)
+    }
+
+    func cancelIndexing() { DriveCatalog.cancelRequested = true }
+
+    private func next() {
+        guard indexing == nil, !waiting.isEmpty else { return }
+        let vol = waiting.removeFirst()
+        guard FileManager.default.fileExists(atPath: vol.path) else { next(); return }
+        DriveCatalog.cancelRequested = false
+        indexing = (vol.lastPathComponent, 0)
+        let wasIgnored = drives.first { $0.uuid == volumeID(vol) }?.ignored == true
+        Task.detached {
+            let result = CatalogIO.index(vol, progress: { n in
+                Task { @MainActor in DriveCatalog.shared.indexing?.files = n }
+            }, cancelled: { DriveCatalog.cancelRequested })
+            let err: String? = {
+                guard let r = result, !wasIgnored else { return nil }
+                do { try CatalogIO.save(r.0, list: r.1); return nil } catch { return "Couldn't save the drive list: \(error.localizedDescription)" }
+            }()
+            await MainActor.run {
+                let c = DriveCatalog.shared
+                c.lastError = err
+                c.indexing = nil
+                if let info = result?.0, err == nil, !wasIgnored {
+                    c.lists[info.uuid] = nil
+                    c.drives.removeAll { $0.uuid == info.uuid }
+                    c.drives.append(info)
+                    if !c.query.isEmpty { c.search() }
+                }
+                c.refreshConnected()
+                c.next()
+            }
+        }
+    }
+
+    nonisolated(unsafe) static var cancelRequested = false
+
+    /// Stop listing a drive and forget it (on every Mac that shares the catalog folder).
+    func ignore(_ d: DriveInfo) {
+        var i = d; i.ignored = true; i.folders = []; i.sheets = []; i.files = 0; i.bytes = 0
+        try? FileManager.default.removeItem(at: CatalogIO.listURL(d.uuid))
+        try? CatalogIO.save(i, list: nil)
+        lists[d.uuid] = nil
+        hits[d.uuid] = nil
+        reload()
+    }
+
+    func unignore(_ d: DriveInfo) {
+        try? FileManager.default.removeItem(at: CatalogIO.infoURL(d.uuid))
+        reload()
+        if let v = CatalogIO.mounted(d.uuid) { enqueue(v, force: true) }
+    }
+
+    /// Use another folder for the catalog. Drives already listed are copied over
+    /// unless the new folder has a newer list for the same drive.
+    func setFolder(_ new: URL) {
+        let old = folder
+        UserDefaults.standard.set(new.path, forKey: "catalogFolder")
+        folder = new
+        let fm = FileManager.default
+        try? fm.createDirectory(at: new, withIntermediateDirectories: true)
+        let there = Dictionary(CatalogIO.loadAll(in: new).map { ($0.uuid, $0.indexedAt) }, uniquingKeysWith: { a, _ in a })
+        for d in CatalogIO.loadAll(in: old) where (there[d.uuid] ?? .distantPast) < d.indexedAt {
+            for (a, b) in [(CatalogIO.listURL(d.uuid, in: old), CatalogIO.listURL(d.uuid, in: new)),
+                           (CatalogIO.infoURL(d.uuid, in: old), CatalogIO.infoURL(d.uuid, in: new))] where fm.fileExists(atPath: a.path) {
+                try? fm.removeItem(at: b)
+                try? fm.copyItem(at: a, to: b)
+            }
+        }
+        lists = [:]
+        reload()
+    }
+
+    func search() {
+        searchTask?.cancel()
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard q.count >= 2 else { hits = [:]; searching = false; return }
+        searching = true
+        let drives = visible
+        searchTask = Task {
+            var cached = self.lists
+            try? await Task.sleep(nanoseconds: 250_000_000)  // wait for typing to pause
+            if Task.isCancelled { return }
+            var found: [String: [CatalogHit]] = [:]
+            for d in drives {
+                if Task.isCancelled { return }
+                let have = cached[d.uuid]
+                let list: (raw: Data, lower: Data)?
+                if let have, have.at == d.indexedAt { list = (have.raw, have.lower) }
+                else {
+                    list = await Task.detached { CatalogIO.loadList(d.uuid) }.value
+                    if let list { cached[d.uuid] = (d.indexedAt, list.raw, list.lower) }
+                }
+                guard let list else { continue }
+                let uuid = d.uuid
+                let h = await Task.detached { CatalogIO.search(q, uuid: uuid, list: list, limit: 200) }.value
+                if !h.isEmpty { found[d.uuid] = h }
+            }
+            if Task.isCancelled { return }
+            self.lists = cached
+            self.hits = found
+            self.searching = false
+        }
+    }
+
+    /// The folder on the drive (if plugged in) for a drive-relative path.
+    func liveURL(_ uuid: String, _ path: String) -> URL? {
+        guard let v = CatalogIO.mounted(uuid) else { return nil }
+        return v.appendingPathComponent(path)
+    }
+
+    /// Contact sheet for a hit inside a Day Offload card folder: on the drive if it's
+    /// plugged in, else the copy saved to the contact-sheet folder (if any).
+    func sheet(for h: CatalogHit, sheetFolder: URL?) -> URL? {
+        guard let d = drives.first(where: { $0.uuid == h.uuid }),
+              let dir = d.sheets.first(where: { h.path == $0 || h.path.hasPrefix($0 + "/") }) else { return nil }
+        if let v = CatalogIO.mounted(h.uuid) {
+            let u = v.appendingPathComponent(dir).appendingPathComponent("_contact_sheet.html")
+            if FileManager.default.fileExists(atPath: u.path) { return u }
+        }
+        guard let f = sheetFolder else { return nil }
+        let card = (dir as NSString).lastPathComponent
+        let parent = ((dir as NSString).deletingLastPathComponent as NSString).lastPathComponent
+        let isDay = parent.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil
+        let u = f.appendingPathComponent(Thumbs.safeName(isDay ? "\(parent) \(card)" : "\(card) (whole)") + ".html")
+        return FileManager.default.fileExists(atPath: u.path) ? u : nil
+    }
+}
+
+// MARK: - Views
+
+func sizeText(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
+
+func whenText(_ d: Date) -> String {
+    let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .none
+    if Calendar.current.isDateInToday(d) { return "today" }
+    return f.string(from: d)
+}
+
+struct DrivesView: View {
+    @ObservedObject var m: Model
+    @ObservedObject var c = DriveCatalog.shared
+    @State private var open: Set<String> = []
+
+    var body: some View {
+        // Search
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Search every drive — project, card, clip name…", text: $c.query)
+                    .textFieldStyle(.plain).font(.title3)
+                    .onChange(of: c.query) { _, _ in c.search() }
+                if c.searching { ProgressView().controlSize(.small) }
+                if !c.query.isEmpty {
+                    Button { c.query = ""; c.search() } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(14)
+        .glassPanel(tint: nil, cornerRadius: 18)
+
+        if !c.query.trimmingCharacters(in: .whitespaces).isEmpty && !c.searching {
+            if c.hits.isEmpty {
+                Text(c.query.count < 2 ? "Type at least 2 letters." : "Not found on any listed drive.")
+                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 4)
+            }
+            ForEach(c.visible.filter { c.hits[$0.uuid] != nil }) { d in
+                results(d, c.hits[d.uuid] ?? [])
+            }
+        }
+
+        if let i = c.indexing {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("Listing “\(i.name)” · \(i.files.formatted()) files so far").font(.callout)
+                Spacer()
+                Button("Stop") { c.cancelIndexing() }.glassButton().controlSize(.small)
+            }
+            .padding(12)
+            .glassPanel(tint: .accentColor.opacity(0.15), cornerRadius: 16)
+        }
+        if let e = c.lastError { Text(e).font(.caption).foregroundStyle(.red) }
+
+        Card(title: "Drives", symbol: "externaldrive.fill", summary: "\(c.visible.count) drives") {
+            if c.visible.isEmpty {
+                Text("Plug in a backup drive and it is listed here automatically — every folder and file, so you can find things after it's unplugged.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(c.visible) { d in driveRow(d) }
+        }
+
+        Card(title: "Catalog settings", symbol: "gearshape", summary: c.folder.lastPathComponent) {
+            Toggle("List a backup drive automatically when it's plugged in", isOn: $c.auto).toggleStyle(.switch)
+            Text("Only reads the drive — nothing is written to it. Camera cards and disk images are skipped. Drives you offload to are updated after each offload.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Image(systemName: c.folder == CatalogIO.defaultFolder ? "internaldrive" : "icloud").foregroundStyle(.secondary)
+                Text(c.folder == CatalogIO.defaultFolder ? "Catalog kept on this Mac only" : "Catalog folder: “\(c.folder.lastPathComponent)”")
+                    .lineLimit(1).truncationMode(.middle).help(c.folder.path)
+                Spacer()
+                Button(c.folder == CatalogIO.defaultFolder ? "Share via a synced folder…" : "Change…") {
+                    if let u = m.pickFolder("Choose a folder in iCloud Drive or Dropbox — every Mac that uses it shares the same drive catalog") {
+                        c.setFolder(u)
+                    }
+                }
+                .glassButton().controlSize(.small)
+            }
+            .font(.caption)
+            if !c.ignoredDrives.isEmpty {
+                Fold("Not listed (\(c.ignoredDrives.count))", symbol: "eye.slash", key: "catalog.ignored", openByDefault: false) {
+                    ForEach(c.ignoredDrives) { d in
+                        HStack {
+                            Text(d.name).font(.caption)
+                            Spacer()
+                            Button("List again") { c.unignore(d) }.buttonStyle(.link).font(.caption)
+                        }
+                    }
+                }
+            }
+        }
+        .task { c.reload() }
+    }
+
+    func driveRow(_ d: DriveInfo) -> some View {
+        let online = c.connected.contains(d.uuid)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button { withAnimation(.snappy) { if open.contains(d.uuid) { open.remove(d.uuid) } else { open.insert(d.uuid) } } } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: online ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+                        .foregroundStyle(online ? Color.green : Color.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(d.name).bold()
+                        Text("\(sizeText(d.bytes)) in \(d.files.formatted()) files"
+                             + (d.capacity > 0 ? " · \(sizeText(d.free)) free of \(sizeText(d.capacity))" : ""))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(online ? "connected" : "last seen \(whenText(d.indexedAt))")
+                        .font(.caption).foregroundStyle(online ? .green : .secondary)
+                    FoldChevron(open: open.contains(d.uuid))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if open.contains(d.uuid) {
+                if d.capacity > 0 {
+                    ProgressView(value: Double(max(d.capacity - d.free, 0)), total: Double(d.capacity))
+                }
+                ForEach(d.folders.prefix(30), id: \.self) { f in
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder").font(.caption2).foregroundStyle(.secondary)
+                        Text(f.name).font(.caption).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text("\(fileCount(f.files)) · \(sizeText(f.bytes))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+                if d.folders.count > 30 {
+                    Text("+ \(d.folders.count - 30) more folders").font(.caption2).foregroundStyle(.tertiary)
+                }
+                HStack {
+                    Text("Listed \(whenText(d.indexedAt))\(d.indexedOn.isEmpty ? "" : " on \(d.indexedOn)")")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                    Spacer()
+                    if online {
+                        Button("Open") { if let v = CatalogIO.mounted(d.uuid) { NSWorkspace.shared.open(v) } }
+                            .glassButton().controlSize(.small)
+                        Button("List again") { c.rescan(d) }.glassButton().controlSize(.small)
+                            .disabled(c.indexing != nil)
+                    }
+                    Button("Don't list") { c.ignore(d) }.glassButton().controlSize(.small)
+                        .help("Forget this drive and don't list it again (you can undo this in Catalog settings).")
+                }
+            }
+        }
+        .padding(.vertical, 6).padding(.horizontal, 10)
+        .background(.primary.opacity(0.05), in: .rect(cornerRadius: 12))
+    }
+
+    func results(_ d: DriveInfo, _ hs: [CatalogHit]) -> some View {
+        let online = c.connected.contains(d.uuid)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: online ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+                    .foregroundStyle(online ? Color.green : Color.secondary)
+                Text(d.name).font(.headline)
+                Text(online ? "connected" : "not connected · listed \(whenText(d.indexedAt))")
+                    .font(.caption).foregroundStyle(online ? .green : .secondary)
+                Spacer()
+                Text(hs.count >= 200 ? "200+ matches" : "\(hs.count) match\(hs.count == 1 ? "" : "es")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(hs.prefix(50)) { h in
+                HStack(spacing: 8) {
+                    Image(systemName: h.isFolder ? "folder.fill" : "doc").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(h.name).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Text(h.parent.isEmpty ? "/" : h.parent).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.head).help(h.path)
+                    }
+                    Spacer()
+                    Text(h.isFolder ? "\(fileCount(h.files)) · \(sizeText(h.bytes))" : sizeText(h.bytes))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    if let s = c.sheet(for: h, sheetFolder: m.sheetFolder) {
+                        Button { NSWorkspace.shared.open(s) } label: { Image(systemName: "photo.on.rectangle") }
+                            .glassButton().controlSize(.small).help("Contact sheet")
+                    }
+                    if online, let u = c.liveURL(h.uuid, h.path) {
+                        Button { revealInFinder(u.path) } label: { Image(systemName: "magnifyingglass") }
+                            .glassButton().controlSize(.small).help("Show in Finder")
+                    }
+                }
+            }
+            if hs.count > 50 {
+                Text("+ \(hs.count - 50) more — type more of the name to narrow it down.").font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassPanel(tint: nil, cornerRadius: 18)
+    }
+}
