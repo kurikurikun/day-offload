@@ -466,6 +466,7 @@ final class DriveCatalog: ObservableObject {
                     c.drives.removeAll { $0.uuid == info.uuid }
                     c.drives.append(info)
                     if !c.query.isEmpty { c.search() }
+                    CatalogSync.shared.run()
                 }
                 c.refreshConnected()
                 c.next()
@@ -483,6 +484,7 @@ final class DriveCatalog: ObservableObject {
         lists[d.uuid] = nil
         hits[d.uuid] = nil
         reload()
+        CatalogSync.shared.run()
     }
 
     func unignore(_ d: DriveInfo) {
