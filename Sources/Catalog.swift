@@ -181,6 +181,11 @@ enum CatalogIO {
                                                      options: [.skipsHiddenFiles, .skipsPackageDescendants],
                                                      errorHandler: { _, _ in true }) else { return nil }
         let base = vol.standardizedFileURL.path
+        // Never hold up an eject: EjectWatch flags the drive the moment macOS asks to unmount it,
+        // this walk stops within one file, and the enumerator (and its open folders) is released.
+        EjectWatch.shared.begin(base)
+        defer { EjectWatch.shared.end(base) }
+        func stop() -> Bool { EjectWatch.shared.isEjecting(base) || cancelled() }
         var out = Data(); out.reserveCapacity(4 << 20)
         var files = 0, total: Int64 = 0
         var top: [String: DriveFolder] = [:]
@@ -198,14 +203,20 @@ enum CatalogIO {
             var s: Int64 = 0
             if let pe = FileManager.default.enumerator(at: u, includingPropertiesForKeys: [.fileSizeKey], options: [],
                                                        errorHandler: { _, _ in true }) {
-                for case let f as URL in pe { s += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
+                for case let f as URL in pe {
+                    if stop() { break }
+                    s += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                }
             }
             return s
         }
 
+        var seen = 0
         for case let url as URL in e {
-            if files % 2000 == 0 {
-                if cancelled() || !FileManager.default.fileExists(atPath: base) { return nil }
+            if stop() { return nil }
+            seen += 1
+            if seen % 2000 == 0 {
+                if !FileManager.default.fileExists(atPath: base) { return nil }
                 progress(files)
             }
             let name = url.lastPathComponent
@@ -229,7 +240,7 @@ enum CatalogIO {
             top[first, default: DriveFolder(name: first, files: 0, bytes: 0)].files += 1
             top[first]!.bytes += size
         }
-        if cancelled() || !FileManager.default.fileExists(atPath: base) { return nil }
+        if stop() || !FileManager.default.fileExists(atPath: base) { return nil }
         let rv = try? vol.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeLocalizedNameKey])
         let info = DriveInfo(uuid: uuid, name: rv?.volumeLocalizedName ?? vol.lastPathComponent,
                              capacity: Int64(rv?.volumeTotalCapacity ?? 0), free: Int64(rv?.volumeAvailableCapacity ?? 0),
@@ -364,8 +375,56 @@ enum CatalogIO {
 
 /// Runs headless from the launchd mount helper: list backup drives that were just plugged
 /// in while the app is closed. Skips drives listed in the last 10 minutes.
+/// Listens for macOS asking to unmount a drive (Finder eject, diskutil, the menu bar) and
+/// makes any listing of that drive stop and let go before the unmount goes ahead, so
+/// Day Offload never causes "the disk wasn't ejected because a program may be using it".
+final class EjectWatch: @unchecked Sendable {
+    static let shared = EjectWatch()
+    private let lock = NSLock()
+    /// Drives macOS asked to unmount, and when. Kept for a minute so a queued listing
+    /// of the same drive doesn't start again while the eject is going through.
+    private var ejecting: [String: Date] = [:]
+    private var listing = Set<String>()
+    private var session: DASession?
+    private let queue = DispatchQueue(label: "co.move-ment.dayoffload.ejectwatch")
+
+    func start() {
+        lock.lock(); defer { lock.unlock() }
+        guard session == nil, let s = DASessionCreate(kCFAllocatorDefault) else { return }
+        DASessionSetDispatchQueue(s, queue)
+        DARegisterDiskUnmountApprovalCallback(s, nil, ejectWatchApproval, nil)
+        session = s
+    }
+
+    func begin(_ path: String) { lock.lock(); listing.insert(path); lock.unlock() }
+    func end(_ path: String) { lock.lock(); listing.remove(path); lock.unlock() }
+    func isEjecting(_ path: String) -> Bool { lock.lock(); defer { lock.unlock() }; return ejecting[path].map { Date().timeIntervalSince($0) < 60 } ?? false }
+
+    /// Called on the DiskArbitration queue before an unmount: flag the drive and wait
+    /// (at most 5 s) until the listing has stopped, then let the unmount go ahead.
+    func unmounting(_ path: String) {
+        lock.lock(); ejecting[path] = Date(); lock.unlock()
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            lock.lock(); let busy = listing.contains(path); lock.unlock()
+            if !busy { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+}
+
+/// DiskArbitration unmount-approval callback: never objects, only makes the listing let go first.
+private func ejectWatchApproval(_ disk: DADisk, _ context: UnsafeMutableRawPointer?) -> Unmanaged<DADissenter>? {
+    if let d = DADiskCopyDescription(disk) as? [String: Any],
+       let u = d[kDADiskDescriptionVolumePathKey as String] as? URL {
+        EjectWatch.shared.unmounting(u.standardizedFileURL.path)
+    }
+    return nil
+}
+
 func catalogMountCheck(dests: [String]) {
     guard UserDefaults.standard.object(forKey: "catalogAuto") as? Bool ?? true else { return }
+    EjectWatch.shared.start()
     let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
     let known = Dictionary(CatalogIO.loadAll().map { ($0.uuid, $0) }, uniquingKeysWith: { a, _ in a })
     let listed = Set(known.values.filter { $0.ignored != true }.map(\.uuid))
@@ -432,6 +491,7 @@ final class DriveCatalog: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        EjectWatch.shared.start()
         reload()
         guard auto else { return }
         let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
