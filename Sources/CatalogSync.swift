@@ -9,6 +9,7 @@
 // each listing; offline is fine, it just tries again later.
 
 import Foundation
+import SwiftUI
 
 @MainActor
 final class CatalogSync: ObservableObject {
@@ -117,5 +118,52 @@ final class CatalogSync: ObservableObject {
         if let d = f.date(from: s) { return d }
         f.formatOptions = [.withInternetDateTime]
         return f.date(from: s)
+    }
+}
+
+
+/// In the Drives tab's Catalog settings: send the catalog to Crew Book, or paste the upload key first.
+struct CatalogWebRow: View {
+    @ObservedObject var sync = CatalogSync.shared
+    @ObservedObject var up = SheetUploader.shared
+    // Not @State: on Macs with only the Command Line Tools the @State macro plugin is missing.
+    private let draftState = State(initialValue: "" as String)
+    private var draft: String { get { draftState.wrappedValue } nonmutating set { draftState.wrappedValue = newValue } }
+
+    var status: String {
+        if let s = sync.status { return s }
+        if sync.busy { return "Checking the drive catalog…" }
+        if let e = sync.lastError { return "Couldn't send the drive catalog — will retry in 5 minutes. (\(e.prefix(120)))" }
+        return sync.lastDone != nil ? "Drive catalog is up to date in Crew Book." : "Drive lists go up after each drive is listed."
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            if up.isSetUp {
+                HStack {
+                    Toggle("Send drive catalog to Crew Book", isOn: $sync.enabled).toggleStyle(.switch)
+                    Spacer()
+                    Link("Open Crew Book", destination: URL(string: "https://crew.move-ment.co/#drives")!).font(.caption)
+                }
+                Text(sync.enabled ? status : "Search every drive from anywhere in Crew Book's Drives tab (only file names, sizes and dates are sent).")
+                    .font(.caption).foregroundStyle(sync.lastError != nil && sync.enabled ? .orange : .secondary)
+            } else {
+                Text("Send drive catalog to Crew Book").font(.callout)
+                Text("Paste the Crew Book upload key (from Day Offload on a Mac that uploads contact sheets: “Copy upload key for another Mac”).")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    SecureField("Upload key (starts with cs1.)", text: draftState.projectedValue).textFieldStyle(.roundedBorder)
+                    Button("Save") {
+                        up.keyText = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if up.isSetUp { draft = ""; sync.enabled = true; sync.run() }
+                    }
+                    .disabled(draft.isEmpty)
+                }
+                if !draft.isEmpty && !draft.hasPrefix("cs1.") {
+                    Text("That doesn't look like an upload key (it starts with cs1.).").font(.caption2).foregroundStyle(.orange)
+                }
+            }
+        }
     }
 }

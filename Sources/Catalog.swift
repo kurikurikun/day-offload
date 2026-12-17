@@ -748,6 +748,7 @@ struct DrivesView: View {
                 .glassButton().controlSize(.small)
             }
             .font(.caption)
+            CatalogWebRow()
             if !c.ignoredDrives.isEmpty {
                 Fold("Not listed (\(c.ignoredDrives.count))", symbol: "eye.slash", key: "catalog.ignored", openByDefault: false) {
                     ForEach(c.ignoredDrives) { d in
