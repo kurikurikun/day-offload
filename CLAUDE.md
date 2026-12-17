@@ -38,4 +38,5 @@ On the Mac with the Developer ID cert (Chris's M1 Mac mini), one command:
 - Manifest `_offload_manifest.csv` columns: path,size,mtime,md5,xxh3_128,verified_at,source. Old manifests without xxh3 are upgraded in place.
 - Compare matches shoot files to the office by (file name, size); Stow's `_verification/checksums.csv` gives the office hash; folders without Stow records are read. Shoot-only `Proxy/` folders are informational, not errors. Real gaps list every file by name.
 - Backup drives are never treated as cards: any destination's volume is remembered (`notCardVolumes`), drives with `_offload_manifest.csv` / `_verification` near the top are skipped, and media must sit at the card's top levels.
+- No `@State` (and no other SwiftUI macros): with only the Command Line Tools installed (e.g. the MacBook Neo) the SwiftUIMacros plugin is missing and the build fails. Store `State(initialValue:)` in a `let` and wrap it in a computed property with a nonmutating setter (see UploadRow, DrivesView).
 - Each ad-hoc rebuild is a "new app" to macOS privacy (TCC): it asks again for removable-volume access. Notarized releases keep the grant across updates.

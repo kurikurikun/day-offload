@@ -1197,9 +1197,13 @@ struct ArrivalNote: View {
 /// "Upload contact sheets to Crew Book": set up once per Mac with an upload key.
 struct UploadRow: View {
     @ObservedObject var up = SheetUploader.shared
-    @State private var adding = false
-    @State private var draft = ""
-    @State private var copied = false
+    // Not @State: on Macs with only the Command Line Tools the @State macro plugin is missing.
+    private let addingState = State(initialValue: false as Bool)
+    private var adding: Bool { get { addingState.wrappedValue } nonmutating set { addingState.wrappedValue = newValue } }
+    private let draftState = State(initialValue: "" as String)
+    private var draft: String { get { draftState.wrappedValue } nonmutating set { draftState.wrappedValue = newValue } }
+    private let copiedState = State(initialValue: false as Bool)
+    private var copied: Bool { get { copiedState.wrappedValue } nonmutating set { copiedState.wrappedValue = newValue } }
 
     var status: String {
         if up.busy { return "Uploading contact sheets…" }
@@ -1234,7 +1238,7 @@ struct UploadRow: View {
                     .buttonStyle(.link).font(.caption)
                 if adding {
                     HStack {
-                        SecureField("Paste the upload key", text: $draft).textFieldStyle(.roundedBorder)
+                        SecureField("Paste the upload key", text: draftState.projectedValue).textFieldStyle(.roundedBorder)
                         Button("Save") { up.keyText = draft; if up.isSetUp { up.enabled = true; adding = false } }
                             .disabled(draft.isEmpty)
                     }

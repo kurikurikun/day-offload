@@ -605,7 +605,9 @@ func whenText(_ d: Date) -> String {
 struct DrivesView: View {
     @ObservedObject var m: Model
     @ObservedObject var c = DriveCatalog.shared
-    @State private var open: Set<String> = []
+    // Not @State: on Macs with only the Command Line Tools the @State macro plugin is missing.
+    private let openState = State(initialValue: [] as Set<String>)
+    private var open: Set<String> { get { openState.wrappedValue } nonmutating set { openState.wrappedValue = newValue } }
 
     var body: some View {
         // Search
