@@ -105,7 +105,35 @@ enum CatalogIO {
         guard let v = try? vol.resourceValues(forKeys: keys) else { return false }
         if v.volumeIsRootFileSystem == true || v.volumeIsLocal == false || v.volumeIsInternal == true { return false }
         if isDiskImage(vol) { return false }
+        // A drive we can't read yet (e.g. macOS is still asking for removable-volume access)
+        // is not listed: unreadable must never count as "not a card". It's tried again next mount.
+        guard let signs = cameraSigns(vol), !signs else { return false }
         return !looksLikeCard(vol, dests: dests)
+    }
+
+    /// Files only a camera writes at the top of its card.
+    static let cardOnlyExtensions: Set<String> = ["braw", "r3d", "mxf", "ari", "arx", "crm", "insv", "lrv", "mts", "m2ts"]
+
+    /// True if the volume's top level looks like a camera card, nil if it can't be read.
+    /// Unlike `looksLikeCard` this ignores the backup-drive memory (`notCardVolumes`, saved
+    /// destinations): a card that was once picked by mistake is still a card.
+    static func cameraSigns(_ vol: URL) -> Bool? {
+        let fm = FileManager.default
+        guard let top = try? fm.contentsOfDirectory(atPath: vol.path) else { return nil }
+        let names = top.filter { !$0.hasPrefix(".") }
+        // Day Offload / Stow records near the top: a backup drive.
+        if names.contains("_offload_manifest.csv") || names.contains("_verification") { return false }
+        for n in names {
+            var dir: ObjCBool = false
+            guard fm.fileExists(atPath: vol.appendingPathComponent(n).path, isDirectory: &dir), dir.boolValue else { continue }
+            let sub = (try? fm.contentsOfDirectory(atPath: vol.appendingPathComponent(n).path)) ?? []
+            if sub.contains("_offload_manifest.csv") || sub.contains("_verification") { return false }
+        }
+        for n in names {
+            if cameraFolders.contains(n.uppercased()) || n.uppercased().hasSuffix(".RDM") { return true }
+            if cardOnlyExtensions.contains((n as NSString).pathExtension.lowercased()) { return true }
+        }
+        return false
     }
 
     /// Lists every file on the drive. Read-only. Hidden files, Day Offload thumbnails and
@@ -174,6 +202,54 @@ enum CatalogIO {
                              files: files, bytes: total, indexedAt: Date(), indexedOn: Host.current().localizedName ?? "",
                              folders: top.values.sorted { $0.bytes > $1.bytes }, sheets: sheets.sorted(), ignored: nil)
         return (info, out)
+    }
+
+    struct FolderView {
+        var folders: [CatalogHit] = []
+        var files: [CatalogHit] = []
+        var moreFolders = 0, moreFiles = 0
+    }
+
+    /// The direct contents of a folder (drive-relative path, "" for the top), from the list:
+    /// subfolders with their total file count and size, then files.
+    static func children(of path: String, uuid: String, raw: Data, cap: Int = 500) -> FolderView {
+        let prefix = Array((path.isEmpty ? "" : path + "/").utf8)
+        var folders: [String: (files: Int, bytes: Int64, mtime: Int64)] = [:]
+        var files: [CatalogHit] = []
+        raw.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+            guard let base = b.baseAddress else { return }
+            let n = b.count, p = prefix.count
+            var s = 0
+            while s < n {
+                let nl = memchr(base + s, 10, n - s).map { base.distance(to: UnsafeRawPointer($0)) } ?? n
+                defer { s = nl + 1 }
+                guard nl - s > p, prefix.withUnsafeBytes({ memcmp(base + s, $0.baseAddress!, p) == 0 }) || p == 0 else { continue }
+                guard let line = String(bytes: UnsafeRawBufferPointer(start: base + s + p, count: nl - s - p), encoding: .utf8) else { continue }
+                let f = line.split(separator: "\t", omittingEmptySubsequences: false)
+                guard f.count >= 3 else { continue }
+                let size = Int64(f[1]) ?? 0, mtime = Int64(f[2]) ?? 0
+                if let slash = f[0].firstIndex(of: "/") {
+                    let name = String(f[0][..<slash])
+                    var e = folders[name] ?? (0, 0, 0)
+                    e.files += 1; e.bytes += size; e.mtime = max(e.mtime, mtime)
+                    folders[name] = e
+                } else {
+                    files.append(CatalogHit(uuid: uuid, path: path.isEmpty ? String(f[0]) : path + "/" + f[0], isFolder: false,
+                                            files: 1, bytes: size, mtime: Date(timeIntervalSince1970: TimeInterval(mtime))))
+                }
+            }
+        }
+        var v = FolderView()
+        let fs = folders.sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
+        v.folders = fs.prefix(cap).map { k, e in
+            CatalogHit(uuid: uuid, path: path.isEmpty ? k : path + "/" + k, isFolder: true, files: e.files, bytes: e.bytes,
+                       mtime: Date(timeIntervalSince1970: TimeInterval(e.mtime)))
+        }
+        v.moreFolders = max(fs.count - cap, 0)
+        files.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        v.moreFiles = max(files.count - cap, 0)
+        v.files = Array(files.prefix(cap))
+        return v
     }
 
     /// The decompressed list, plus a copy with A–Z folded to a–z (same byte offsets) for searching.
@@ -281,6 +357,11 @@ final class DriveCatalog: ObservableObject {
     @Published var query = ""
     @Published var hits: [String: [CatalogHit]] = [:]
     @Published var searching = false
+
+    /// Folder being browsed: drive UUID + drive-relative path ("" = top of the drive).
+    @Published var browsing: (uuid: String, path: String)?
+    @Published var folderView: CatalogIO.FolderView?
+    private var browseTask: Task<Void, Never>?
 
     @Published var auto: Bool = UserDefaults.standard.object(forKey: "catalogAuto") as? Bool ?? true {
         didSet { UserDefaults.standard.set(auto, forKey: "catalogAuto") }
@@ -430,6 +511,31 @@ final class DriveCatalog: ObservableObject {
         reload()
     }
 
+    /// Cached list for a drive (loaded off the main thread).
+    func list(for d: DriveInfo) async -> (raw: Data, lower: Data)? {
+        if let have = lists[d.uuid], have.at == d.indexedAt { return (have.raw, have.lower) }
+        let uuid = d.uuid
+        guard let l = await Task.detached(operation: { CatalogIO.loadList(uuid) }).value else { return nil }
+        lists[d.uuid] = (d.indexedAt, l.raw, l.lower)
+        return l
+    }
+
+    func browse(_ uuid: String, _ path: String) {
+        browseTask?.cancel()
+        browsing = (uuid, path)
+        folderView = nil
+        guard let d = drives.first(where: { $0.uuid == uuid }) else { return }
+        browseTask = Task {
+            guard let l = await list(for: d), !Task.isCancelled else { return }
+            let raw = l.raw
+            let v = await Task.detached { CatalogIO.children(of: path, uuid: uuid, raw: raw) }.value
+            if Task.isCancelled { return }
+            folderView = v
+        }
+    }
+
+    func closeBrowser() { browseTask?.cancel(); browsing = nil; folderView = nil }
+
     func search() {
         searchTask?.cancel()
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -529,6 +635,10 @@ struct DrivesView: View {
             }
         }
 
+        if let b = c.browsing, let d = c.drives.first(where: { $0.uuid == b.uuid }) {
+            browser(d, b.path)
+        }
+
         if let i = c.indexing {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
@@ -607,12 +717,17 @@ struct DrivesView: View {
                     ProgressView(value: Double(max(d.capacity - d.free, 0)), total: Double(d.capacity))
                 }
                 ForEach(d.folders.prefix(30), id: \.self) { f in
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder").font(.caption2).foregroundStyle(.secondary)
-                        Text(f.name).font(.caption).lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Text("\(fileCount(f.files)) · \(sizeText(f.bytes))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Button { c.browse(d.uuid, f.name == "(top level files)" ? "" : f.name) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder").font(.caption2).foregroundStyle(.secondary)
+                            Text(f.name).font(.caption).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Text("\(fileCount(f.files)) · \(sizeText(f.bytes))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
                 if d.folders.count > 30 {
                     Text("+ \(d.folders.count - 30) more folders").font(.caption2).foregroundStyle(.tertiary)
@@ -621,6 +736,7 @@ struct DrivesView: View {
                     Text("Listed \(whenText(d.indexedAt))\(d.indexedOn.isEmpty ? "" : " on \(d.indexedOn)")")
                         .font(.caption2).foregroundStyle(.tertiary)
                     Spacer()
+                    Button("Browse") { c.browse(d.uuid, "") }.glassButton().controlSize(.small)
                     if online {
                         Button("Open") { if let v = CatalogIO.mounted(d.uuid) { NSWorkspace.shared.open(v) } }
                             .glassButton().controlSize(.small)
@@ -634,6 +750,89 @@ struct DrivesView: View {
         }
         .padding(.vertical, 6).padding(.horizontal, 10)
         .background(.primary.opacity(0.05), in: .rect(cornerRadius: 12))
+    }
+
+    /// Folder-by-folder view of a drive, from its list — works with the drive unplugged.
+    func browser(_ d: DriveInfo, _ path: String) -> some View {
+        let online = c.connected.contains(d.uuid)
+        let comps = path.split(separator: "/").map(String.init)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: online ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+                    .foregroundStyle(online ? Color.green : Color.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        Button(d.name) { c.browse(d.uuid, "") }.buttonStyle(.link).bold()
+                        ForEach(Array(comps.enumerated()), id: \.offset) { i, name in
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                            if i == comps.count - 1 {
+                                Text(name).bold().lineLimit(1)
+                            } else {
+                                Button(name) { c.browse(d.uuid, comps[0...i].joined(separator: "/")) }.buttonStyle(.link)
+                            }
+                        }
+                    }
+                }
+                Spacer()
+                if online, let u = c.liveURL(d.uuid, path) {
+                    Button { NSWorkspace.shared.open(u) } label: { Image(systemName: "folder") }
+                        .glassButton().controlSize(.small).help("Open in Finder")
+                }
+                Button { c.closeBrowser() } label: { Image(systemName: "xmark") }
+                    .glassButton().controlSize(.small).help("Close")
+            }
+            if !online {
+                Text("Not connected · as listed \(whenText(d.indexedAt))").font(.caption).foregroundStyle(.secondary)
+            }
+            if let v = c.folderView {
+                if v.folders.isEmpty && v.files.isEmpty {
+                    Text("Nothing listed in this folder.").font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(v.folders) { h in
+                    Button { c.browse(d.uuid, h.path) } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder.fill").foregroundStyle(.secondary)
+                            Text(h.name).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Text("\(fileCount(h.files)) · \(sizeText(h.bytes))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if v.moreFolders > 0 {
+                    Text("+ \(v.moreFolders) more folders — search to find one.").font(.caption2).foregroundStyle(.tertiary)
+                }
+                ForEach(v.files) { h in
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc").foregroundStyle(.secondary)
+                        Text(h.name).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Spacer()
+                        if let t = h.mtime {
+                            Text(t.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        Text(sizeText(h.bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        if let s = c.sheet(for: h, sheetFolder: m.sheetFolder) {
+                            Button { NSWorkspace.shared.open(s) } label: { Image(systemName: "photo.on.rectangle") }
+                                .glassButton().controlSize(.small).help("Contact sheet")
+                        }
+                        if online, let u = c.liveURL(h.uuid, h.path) {
+                            Button { revealInFinder(u.path) } label: { Image(systemName: "magnifyingglass") }
+                                .glassButton().controlSize(.small).help("Show in Finder")
+                        }
+                    }
+                }
+                if v.moreFiles > 0 {
+                    Text("+ \(v.moreFiles) more files — search to find one.").font(.caption2).foregroundStyle(.tertiary)
+                }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassPanel(tint: nil, cornerRadius: 18)
     }
 
     func results(_ d: DriveInfo, _ hs: [CatalogHit]) -> some View {
@@ -652,11 +851,16 @@ struct DrivesView: View {
             ForEach(hs.prefix(50)) { h in
                 HStack(spacing: 8) {
                     Image(systemName: h.isFolder ? "folder.fill" : "doc").foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(h.name).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                        Text(h.parent.isEmpty ? "/" : h.parent).font(.caption2.monospaced()).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.head).help(h.path)
+                    Button { c.browse(h.uuid, h.isFolder ? h.path : h.parent) } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(h.name).lineLimit(1).truncationMode(.middle)
+                            Text(h.parent.isEmpty ? "/" : h.parent).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.head).help(h.path)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .help(h.isFolder ? "Open this folder" : "Open the folder it's in")
                     Spacer()
                     Text(h.isFolder ? "\(fileCount(h.files)) · \(sizeText(h.bytes))" : sizeText(h.bytes))
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
