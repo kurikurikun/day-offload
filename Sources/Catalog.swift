@@ -99,16 +99,50 @@ enum CatalogIO {
     }
 
     /// External, local, not a disk image, not a camera card.
-    static func shouldList(_ vol: URL, dests: [String]) -> Bool {
-        guard vol.path.hasPrefix("/Volumes/"), volumeID(vol) != nil else { return false }
+    static func shouldList(_ vol: URL, dests: [String], known: Set<String> = []) -> Bool {
+        skipReason(vol, dests: dests, known: known) == nil
+    }
+
+    /// Why a mounted volume isn't listed automatically (nil = list it).
+    /// `known`: drives already in the catalog — someone chose to list them, so the
+    /// "might be a card" guess no longer applies to them.
+    static func skipReason(_ vol: URL, dests: [String], known: Set<String> = [], force: Bool = false) -> SkipReason? {
+        guard vol.path.hasPrefix("/Volumes/") else { return .system }
         let keys: Set<URLResourceKey> = [.volumeIsRootFileSystemKey, .volumeIsLocalKey, .volumeIsInternalKey]
-        guard let v = try? vol.resourceValues(forKeys: keys) else { return false }
-        if v.volumeIsRootFileSystem == true || v.volumeIsLocal == false || v.volumeIsInternal == true { return false }
-        if isDiskImage(vol) { return false }
+        guard let v = try? vol.resourceValues(forKeys: keys) else { return .unreadable }
+        if v.volumeIsRootFileSystem == true { return .system }
+        guard let id = volumeID(vol) else { return .noID }
         // A drive we can't read yet (e.g. macOS is still asking for removable-volume access)
-        // is not listed: unreadable must never count as "not a card". It's tried again next mount.
-        guard let signs = cameraSigns(vol), !signs else { return false }
-        return !looksLikeCard(vol, dests: dests)
+        // is not listed: unreadable must never count as "not a card".
+        guard let signs = cameraSigns(vol) else { return .unreadable }
+        if force || known.contains(id) { return nil }
+        if v.volumeIsLocal == false { return .network }
+        if isDiskImage(vol) { return .diskImage }
+        if v.volumeIsInternal == true { return .internalDisk }
+        if signs { return .card }
+        // Camera-type media (.mov, .mp4, .wav…) near the top: could be a card, could be a
+        // drive of footage. Not listed by itself; "List it" in the Drives tab settles it.
+        if looksLikeCard(vol, dests: dests) { return .maybeCard }
+        return nil
+    }
+
+    enum SkipReason: String {
+        case system, noID, unreadable, network, diskImage, internalDisk, card, maybeCard
+        /// Shown in the Drives tab (nil = don't show this volume at all).
+        var text: String? {
+            switch self {
+            case .system: return nil
+            case .noID: return "macOS gives this drive's format no ID, so it can't be tracked"
+            case .unreadable: return "Day Offload can't read it — check Removable Volumes access in System Settings › Privacy & Security"
+            case .network: return "network drive"
+            case .diskImage: return "disk image"
+            case .internalDisk: return "macOS reports it as an internal disk"
+            case .card: return "looks like a camera card"
+            case .maybeCard: return "has video or audio clips near the top, so it might be a camera card"
+            }
+        }
+        /// A "List it" button makes sense (the drive can be read and tracked).
+        var canForce: Bool { ![.system, .noID, .unreadable].contains(self) }
     }
 
     /// Files only a camera writes at the top of its card.
@@ -334,7 +368,8 @@ func catalogMountCheck(dests: [String]) {
     guard UserDefaults.standard.object(forKey: "catalogAuto") as? Bool ?? true else { return }
     let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
     let known = Dictionary(CatalogIO.loadAll().map { ($0.uuid, $0) }, uniquingKeysWith: { a, _ in a })
-    for v in vols where CatalogIO.shouldList(v, dests: dests) {
+    let listed = Set(known.values.filter { $0.ignored != true }.map(\.uuid))
+    for v in vols where CatalogIO.shouldList(v, dests: dests, known: listed) {
         guard let id = volumeID(v) else { continue }
         if let k = known[id], k.ignored == true || Date().timeIntervalSince(k.indexedAt) < 600 { continue }
         if let r = CatalogIO.index(v, progress: { _ in }, cancelled: { false }) {
@@ -352,6 +387,8 @@ final class DriveCatalog: ObservableObject {
     /// Drive being listed now and how many files so far.
     @Published var indexing: (name: String, files: Int)?
     @Published var waiting: [URL] = []
+    /// Connected drives that weren't listed, and why (shown with a "List it" button).
+    @Published var skipped: [URL: CatalogIO.SkipReason] = [:]
     @Published var lastError: String?
 
     @Published var query = ""
@@ -375,12 +412,13 @@ final class DriveCatalog: ObservableObject {
     var visible: [DriveInfo] { drives.filter { $0.ignored != true }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
     var ignoredDrives: [DriveInfo] { drives.filter { $0.ignored == true } }
 
-    func reload() {
+    func reload(then: (() -> Void)? = nil) {
         let f = folder
         Task {
             let all = await Task.detached { CatalogIO.loadAll(in: f) }.value
             self.drives = all
             self.refreshConnected()
+            then?()
         }
     }
 
@@ -400,9 +438,10 @@ final class DriveCatalog: ObservableObject {
         Task {
             let all = await Task.detached { CatalogIO.loadAll() }.value
             for v in vols {
-                if let id = volumeID(v), let k = all.first(where: { $0.uuid == id }),
-                   k.ignored == true || Date().timeIntervalSince(k.indexedAt) < 3600 { continue }
-                self.enqueue(v)
+                let k = volumeID(v).flatMap { id in all.first { $0.uuid == id } }
+                if let k, k.ignored == true || Date().timeIntervalSince(k.indexedAt) < 3600 { continue }
+                // Already in the catalog: someone chose to list it, so no "might be a card" guess.
+                self.enqueue(v, force: k != nil)
             }
         }
     }
@@ -414,7 +453,7 @@ final class DriveCatalog: ObservableObject {
 
     func unmounted(_ vol: URL?) {
         refreshConnected()
-        if let vol { waiting.removeAll { $0 == vol } }
+        if let vol { waiting.removeAll { $0 == vol }; skipped[vol] = nil }
     }
 
     /// After an offload: list the drives that were written to.
@@ -427,11 +466,30 @@ final class DriveCatalog: ObservableObject {
     func enqueue(_ vol: URL, force: Bool = false) {
         let dests = savedDestinations()
         let ignored = Set(drives.filter { $0.ignored == true }.map(\.uuid))
+        let known = Set(drives.filter { $0.ignored != true }.map(\.uuid))
         Task {
-            let ok = await Task.detached { CatalogIO.shouldList(vol, dests: dests) }.value
-            guard ok, let id = volumeID(vol), force || !ignored.contains(id) else { return }
+            let reason = await Task.detached { CatalogIO.skipReason(vol, dests: dests, known: known, force: force) }.value
+            if let reason {
+                if reason.text != nil { self.skipped[vol] = reason }
+                return
+            }
+            self.skipped[vol] = nil
+            guard let id = volumeID(vol), force || !ignored.contains(id) else { return }
             if !self.waiting.contains(vol) { self.waiting.append(vol) }
             self.next()
+        }
+    }
+
+    /// Connected drives that are neither listed nor hidden: check them again (e.g. after
+    /// allowing drive access), so the Drives tab can say why each one isn't listed.
+    func checkUnlisted() {
+        refreshConnected()
+        let listedOrIgnored = Set(drives.map(\.uuid))
+        let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
+        skipped = skipped.filter { vols.contains($0.key) }
+        for v in vols where volumeID(v).map({ !listedOrIgnored.contains($0) }) ?? true {
+            if waiting.contains(v) || indexing?.name == v.lastPathComponent { continue }
+            enqueue(v)
         }
     }
 
@@ -659,6 +717,16 @@ struct DrivesView: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             ForEach(c.visible) { d in driveRow(d) }
+            let unlisted: [URL] = c.skipped.filter { $0.value.text != nil }.map { $0.key }.sorted { $0.path < $1.path }
+            if !unlisted.isEmpty {
+                Text("Connected but not listed").font(.caption.bold()).foregroundStyle(.secondary).padding(.top, 4)
+                ForEach(unlisted, id: \.self) { v in unlistedRow(v, c.skipped[v] ?? .system) }
+            }
+            HStack {
+                Spacer()
+                Button { c.checkUnlisted() } label: { Label("Check connected drives", systemImage: "arrow.clockwise") }
+                    .buttonStyle(.link).font(.caption)
+            }
         }
 
         Card(title: "Catalog settings", symbol: "gearshape", summary: c.folder.lastPathComponent) {
@@ -690,7 +758,27 @@ struct DrivesView: View {
                 }
             }
         }
-        .task { c.reload() }
+        .task { c.reload(then: { c.checkUnlisted() }) }
+    }
+
+
+    func unlistedRow(_ v: URL, _ why: CatalogIO.SkipReason) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "externaldrive.badge.questionmark").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(v.lastPathComponent).bold()
+                Text(why.text ?? "").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if why.canForce {
+                Button("List it") { c.enqueue(v, force: true) }.glassButton().controlSize(.small)
+                    .help("List this drive now and every time it's plugged in. Nothing is written to it.")
+            } else {
+                Button("Try again") { c.enqueue(v) }.glassButton().controlSize(.small)
+            }
+        }
+        .padding(.vertical, 6).padding(.horizontal, 10)
+        .background(.primary.opacity(0.05), in: .rect(cornerRadius: 12))
     }
 
     func driveRow(_ d: DriveInfo) -> some View {
