@@ -1197,6 +1197,7 @@ struct ArrivalNote: View {
 /// "Upload contact sheets to Crew Book": set up once per Mac with an upload key.
 struct UploadRow: View {
     @ObservedObject var up = SheetUploader.shared
+    @ObservedObject var sync = CatalogSync.shared
     // Not @State: on Macs with only the Command Line Tools the @State macro plugin is missing.
     private let addingState = State(initialValue: false as Bool)
     private var adding: Bool { get { addingState.wrappedValue } nonmutating set { addingState.wrappedValue = newValue } }
@@ -1211,6 +1212,13 @@ struct UploadRow: View {
         return "\(up.waiting.count) contact sheet\(up.waiting.count == 1 ? "" : "s") waiting to upload" + (up.lastError != nil ? " — will retry when online." : ".")
     }
 
+    var catalogStatus: String {
+        if let s = sync.status { return s }
+        if sync.busy { return "Checking the drive catalog…" }
+        if sync.lastError != nil { return "Couldn't send the drive catalog — will retry when online." }
+        return sync.lastDone != nil ? "Drive catalog is up to date in Crew Book." : "Drive lists go up after each drive is listed."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if up.isSetUp {
@@ -1222,6 +1230,11 @@ struct UploadRow: View {
                 .font(.caption)
                 if up.enabled {
                     Text(status).font(.caption2).foregroundStyle(up.lastError != nil && !up.waiting.isEmpty ? .orange : .secondary)
+                }
+                Toggle("Send drive catalog to Crew Book (Drives tab, search from anywhere)", isOn: $sync.enabled).toggleStyle(.checkbox)
+                    .font(.caption)
+                if sync.enabled {
+                    Text(catalogStatus).font(.caption2).foregroundStyle(sync.lastError != nil ? .orange : .secondary)
                 }
                 HStack(spacing: 12) {
                     Button(copied ? "Copied — paste it into Day Offload on the other Mac" : "Copy upload key for another Mac") {
@@ -1239,7 +1252,7 @@ struct UploadRow: View {
                 if adding {
                     HStack {
                         SecureField("Paste the upload key", text: draftState.projectedValue).textFieldStyle(.roundedBorder)
-                        Button("Save") { up.keyText = draft; if up.isSetUp { up.enabled = true; adding = false } }
+                        Button("Save") { up.keyText = draft; if up.isSetUp { up.enabled = true; adding = false; sync.run() } }
                             .disabled(draft.isEmpty)
                     }
                     if !draft.isEmpty && !draft.hasPrefix("cs1.") {
@@ -1407,7 +1420,7 @@ struct ContentView: View {
         .frame(width: 600)
         .frame(minHeight: 420, idealHeight: 820)
         .background(Backdrop())
-        .task { if !m.isDemo { updates.start(); SheetUploader.shared.start(); DriveCatalog.shared.start() } }
+        .task { if !m.isDemo { updates.start(); SheetUploader.shared.start(); DriveCatalog.shared.start(); CatalogSync.shared.start() } }
         .task {
             // Opened by the card watcher (or with cards already in): go straight to them.
             if m.autoOn && !m.isDemo { m.queueAllMounted() }
