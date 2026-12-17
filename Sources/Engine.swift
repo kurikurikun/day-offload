@@ -439,7 +439,7 @@ enum Engine {
             do {
                 hashes[it.rel] = try copyOne(join(source, it.rel), need.map { join($0, it.rel) }, prog, it.rel)
             } catch {
-                failed.append((it.rel, "copy failed: \(error)"))
+                failed.append((it.rel, "\(it.rel): copy failed: \(error)"))
                 emit(["type": "file_error", "file": it.rel, "message": "\(error)"])
             }
         }
@@ -457,7 +457,7 @@ enum Engine {
                     if got == want {
                         verified[r, default: []].append(it)
                     } else {
-                        failed.append((it.rel, "checksum mismatch on \(r)"))
+                        failed.append((it.rel, "checksum mismatch: \(join(r, it.rel))"))
                         emit(["type": "file_error", "file": it.rel, "message": "Checksum mismatch on \(r)"])
                     }
                     lock.unlock()
