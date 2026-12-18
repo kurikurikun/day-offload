@@ -173,19 +173,31 @@ enum CatalogIO {
     /// Lists every file on the drive. Read-only. Hidden files, Day Offload thumbnails and
     /// unfinished `.partial` copies are left out; app/library bundles count as one item.
     /// Returns nil if the drive went away or `cancelled()` became true.
+    /// Why the last `index` call returned nil (shown in the Drives tab instead of failing silently).
+    nonisolated(unsafe) static var lastFailure: String?
+
     static func index(_ vol: URL, progress: (Int) -> Void, cancelled: () -> Bool) -> (DriveInfo, Data)? {
-        guard let uuid = volumeID(vol) else { return nil }
+        lastFailure = nil
+        guard let uuid = volumeID(vol) else { lastFailure = "macOS gives this drive no ID"; return nil }
+        guard (try? FileManager.default.contentsOfDirectory(atPath: vol.path)) != nil else {
+            lastFailure = "Day Offload can't read it — allow Removable Volumes for Day Offload in System Settings › Privacy & Security (each dev build asks again)"
+            return nil
+        }
         let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .totalFileAllocatedSizeKey,
                                       .contentModificationDateKey]
         guard let e = FileManager.default.enumerator(at: vol, includingPropertiesForKeys: keys,
                                                      options: [.skipsHiddenFiles, .skipsPackageDescendants],
-                                                     errorHandler: { _, _ in true }) else { return nil }
+                                                     errorHandler: { _, _ in true }) else { lastFailure = "couldn't open the drive"; return nil }
         let base = vol.standardizedFileURL.path
         // Never hold up an eject: EjectWatch flags the drive the moment macOS asks to unmount it,
         // this walk stops within one file, and the enumerator (and its open folders) is released.
         EjectWatch.shared.begin(base)
         defer { EjectWatch.shared.end(base) }
-        func stop() -> Bool { EjectWatch.shared.isEjecting(base) || cancelled() }
+        func stop() -> Bool {
+            if EjectWatch.shared.isEjecting(base) { lastFailure = "the drive is being ejected"; return true }
+            if cancelled() { lastFailure = "stopped"; return true }
+            return false
+        }
         var out = Data(); out.reserveCapacity(4 << 20)
         var files = 0, total: Int64 = 0
         var top: [String: DriveFolder] = [:]
@@ -216,7 +228,7 @@ enum CatalogIO {
             if stop() { return nil }
             seen += 1
             if seen % 2000 == 0 {
-                if !FileManager.default.fileExists(atPath: base) { return nil }
+                if !FileManager.default.fileExists(atPath: base) { lastFailure = "the drive was unplugged"; return nil }
                 progress(files)
             }
             let name = url.lastPathComponent
@@ -240,7 +252,8 @@ enum CatalogIO {
             top[first, default: DriveFolder(name: first, files: 0, bytes: 0)].files += 1
             top[first]!.bytes += size
         }
-        if stop() || !FileManager.default.fileExists(atPath: base) { return nil }
+        if stop() { return nil }
+        if !FileManager.default.fileExists(atPath: base) { lastFailure = "the drive was unplugged"; return nil }
         let rv = try? vol.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeLocalizedNameKey])
         let info = DriveInfo(uuid: uuid, name: rv?.volumeLocalizedName ?? vol.lastPathComponent,
                              capacity: Int64(rv?.volumeTotalCapacity ?? 0), free: Int64(rv?.volumeAvailableCapacity ?? 0),
@@ -555,7 +568,10 @@ final class DriveCatalog: ObservableObject {
         Task {
             let reason = await Task.detached { CatalogIO.skipReason(vol, dests: dests, known: known, force: force) }.value
             if let reason {
-                if reason.text != nil { self.skipped[vol] = reason }
+                if let t = reason.text {
+                    self.skipped[vol] = reason
+                    if force { self.lastError = "Couldn't list “\(vol.lastPathComponent)”: \(t)." }
+                }
                 return
             }
             self.skipped[vol] = nil
@@ -579,7 +595,8 @@ final class DriveCatalog: ObservableObject {
     }
 
     func rescan(_ d: DriveInfo) {
-        guard let v = CatalogIO.mounted(d.uuid) else { return }
+        lastError = nil
+        guard let v = CatalogIO.mounted(d.uuid) else { lastError = "“\(d.name)” isn't connected."; return }
         enqueue(v, force: true)
     }
 
@@ -596,8 +613,12 @@ final class DriveCatalog: ObservableObject {
             let result = CatalogIO.index(vol, progress: { n in
                 Task { @MainActor in DriveCatalog.shared.indexing?.files = n }
             }, cancelled: { DriveCatalog.cancelRequested })
+            let failure = CatalogIO.lastFailure
             let err: String? = {
-                guard let r = result, !wasIgnored else { return nil }
+                guard let r = result else {
+                    return failure == nil || failure == "stopped" ? nil : "Couldn't list “\(vol.lastPathComponent)”: \(failure!)."
+                }
+                guard !wasIgnored else { return nil }
                 do { try CatalogIO.save(r.0, list: r.1); return nil } catch { return "Couldn't save the drive list: \(error.localizedDescription)" }
             }()
             await MainActor.run {
