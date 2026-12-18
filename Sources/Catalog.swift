@@ -9,6 +9,7 @@
 // One file per drive means two Macs never write the same file at the same time.
 
 import SwiftUI
+import Combine
 import AppKit
 import DiskArbitration
 
@@ -114,10 +115,12 @@ enum CatalogIO {
         guard let id = volumeID(vol) else { return .noID }
         // A drive we can't read yet (e.g. macOS is still asking for removable-volume access)
         // is not listed: unreadable must never count as "not a card".
+        if !force && !known.contains(id) {
+            if v.volumeIsLocal == false { return .network }
+            if isDiskImage(vol) { return .diskImage }
+        }
         guard let signs = cameraSigns(vol) else { return .unreadable }
         if force || known.contains(id) { return nil }
-        if v.volumeIsLocal == false { return .network }
-        if isDiskImage(vol) { return .diskImage }
         if v.volumeIsInternal == true { return .internalDisk }
         if signs { return .card }
         // Camera-type media (.mov, .mp4, .wav…) near the top: could be a card, could be a
@@ -134,8 +137,7 @@ enum CatalogIO {
             case .system: return nil
             case .noID: return "macOS gives this drive's format no ID, so it can't be tracked"
             case .unreadable: return "Day Offload can't read it — check Removable Volumes access in System Settings › Privacy & Security"
-            case .network: return "network drive"
-            case .diskImage: return "disk image"
+            case .network, .diskImage: return nil  // not backup drives: not worth a row
             case .internalDisk: return "macOS reports it as an internal disk"
             case .card: return "looks like a camera card"
             case .maybeCard: return "has video or audio clips near the top, so it might be a camera card"
@@ -771,63 +773,98 @@ func whenText(_ d: Date) -> String {
 struct DrivesView: View {
     @ObservedObject var m: Model
     @ObservedObject var c = DriveCatalog.shared
-    // Not @State: on Macs with only the Command Line Tools the @State macro plugin is missing.
-    private let openState = State(initialValue: [] as Set<String>)
-    private var open: Set<String> { get { openState.wrappedValue } nonmutating set { openState.wrappedValue = newValue } }
 
+    /// Two columns: drives, search and settings on the left; on the right, whatever was picked
+    /// (a drive's folders, a folder's contents, or search results), each with its own scroll.
     var body: some View {
-        // Search
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search every drive — project, card, clip name…", text: $c.query)
-                    .textFieldStyle(.plain).font(.title3)
-                    .onChange(of: c.query) { _, _ in c.search() }
-                if c.searching { ProgressView().controlSize(.small) }
-                if !c.query.isEmpty {
-                    Button { c.query = ""; c.search() } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.borderless).foregroundStyle(.secondary)
+        HStack(alignment: .top, spacing: 16) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) { sidebar }
+                    .padding(.bottom, 20)
+            }
+            .scrollIndicators(.automatic)
+            .frame(width: 360)
+
+            ScrollViewReader { scroller in
+                ScrollView {
+                    Color.clear.frame(height: 0).id("top")
+                    VStack(alignment: .leading, spacing: 14) { detail }
+                        .padding(.bottom, 20)
+                }
+                .scrollIndicators(.automatic)
+                .onReceive(c.$browsing.map { $0.map { $0.uuid + "/" + $0.path } }.removeDuplicates()) { _ in
+                    scroller.scrollTo("top", anchor: .top)
                 }
             }
+            .frame(maxWidth: .infinity)
         }
-        .padding(14)
-        .glassPanel(tint: nil, cornerRadius: 18)
+        .task { c.reload(then: { c.checkUnlisted() }) }
+    }
 
-        if !c.query.trimmingCharacters(in: .whitespaces).isEmpty && !c.searching {
-            if c.hits.isEmpty {
-                Text(c.query.count < 2 ? "Type at least 2 letters." : "Not found on any listed drive.")
-                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 4)
-            }
-            ForEach(c.visible.filter { c.hits[$0.uuid] != nil }) { d in
-                results(d, c.hits[d.uuid] ?? [])
-            }
-        }
-
+    /// Right column.
+    @ViewBuilder var detail: some View {
         if let b = c.browsing, let d = c.drives.first(where: { $0.uuid == b.uuid }) {
             browser(d, b.path)
+        } else if !c.query.trimmingCharacters(in: .whitespaces).isEmpty {
+            if c.searching {
+                ProgressView().controlSize(.small).padding()
+            } else if c.hits.isEmpty {
+                Text(c.query.count < 2 ? "Type at least 2 letters." : "“\(c.query)” isn't on any listed drive.")
+                    .font(.callout).foregroundStyle(.secondary).padding()
+            } else {
+                Text("Results for “\(c.query)”").font(.title3.bold()).padding(.horizontal, 4)
+                ForEach(c.visible.filter { c.hits[$0.uuid] != nil }) { d in
+                    results(d, c.hits[d.uuid] ?? [])
+                }
+            }
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: "externaldrive.fill").font(.system(size: 40)).foregroundStyle(.tertiary)
+                Text("Pick a drive on the left to look inside it,\nor search every drive at once.")
+                    .multilineTextAlignment(.center).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity).padding(.top, 120)
         }
+    }
+
+    /// Left column.
+    @ViewBuilder var sidebar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Search every drive…", text: $c.query)
+                .textFieldStyle(.plain).font(.title3)
+                .onChange(of: c.query) { _, _ in c.closeBrowser(); c.search() }
+            if c.searching { ProgressView().controlSize(.small) }
+            if !c.query.isEmpty {
+                Button { c.query = ""; c.search() } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .glassPanel(tint: nil, cornerRadius: 16)
 
         if let i = c.indexing {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-                Text("Listing “\(i.name)” · \(i.files.formatted()) files so far").font(.callout)
+                Text("Listing “\(i.name)” · \(i.files.formatted()) files").font(.caption)
                 Spacer()
                 Button("Stop") { c.cancelIndexing() }.glassButton().controlSize(.small)
             }
-            .padding(12)
-            .glassPanel(tint: .accentColor.opacity(0.15), cornerRadius: 16)
+            .padding(10)
+            .glassPanel(tint: .accentColor.opacity(0.15), cornerRadius: 14)
         }
         if let e = c.lastError { Text(e).font(.caption).foregroundStyle(.red) }
 
-        Card(title: "Drives", symbol: "externaldrive.fill", summary: "\(c.visible.count) drives") {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Drives (\(c.visible.count))").font(.caption.bold()).foregroundStyle(.secondary).padding(.horizontal, 6)
             if c.visible.isEmpty {
                 Text("Plug in a backup drive and it is listed here automatically — every folder and file, so you can find things after it's unplugged.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary).padding(6)
             }
             ForEach(c.visible) { d in driveRow(d) }
             let unlisted: [URL] = c.skipped.filter { $0.value.text != nil }.map { $0.key }.sorted { $0.path < $1.path }
             if !unlisted.isEmpty {
-                Text("Connected but not listed").font(.caption.bold()).foregroundStyle(.secondary).padding(.top, 4)
+                Text("Connected but not listed").font(.caption.bold()).foregroundStyle(.secondary).padding(.top, 8).padding(.horizontal, 6)
                 ForEach(unlisted, id: \.self) { v in unlistedRow(v, c.skipped[v] ?? .system) }
             }
             HStack {
@@ -835,15 +872,18 @@ struct DrivesView: View {
                 Button { c.checkUnlisted() } label: { Label("Check connected drives", systemImage: "arrow.clockwise") }
                     .buttonStyle(.link).font(.caption)
             }
+            .padding(.top, 4)
         }
+        .padding(10)
+        .glassPanel(tint: nil, cornerRadius: 18)
 
         Card(title: "Catalog settings", symbol: "gearshape", summary: c.folder.lastPathComponent) {
-            Toggle("List a backup drive automatically when it's plugged in", isOn: $c.auto).toggleStyle(.switch)
+            Toggle("List backup drives automatically when plugged in", isOn: $c.auto).toggleStyle(.switch)
             Text("Only reads the drive — nothing is written to it. Camera cards and disk images are skipped. Drives you offload to are updated after each offload.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 Image(systemName: c.folder == CatalogIO.defaultFolder ? "internaldrive" : "icloud").foregroundStyle(.secondary)
-                Text(c.folder == CatalogIO.defaultFolder ? "Catalog kept on this Mac only" : "Catalog folder: “\(c.folder.lastPathComponent)”")
+                Text(c.folder == CatalogIO.defaultFolder ? "On this Mac only" : "“\(c.folder.lastPathComponent)”")
                     .lineLimit(1).truncationMode(.middle).help(c.folder.path)
                 Spacer()
                 Button(c.folder == CatalogIO.defaultFolder ? "Share via a synced folder…" : "Change…") {
@@ -867,9 +907,7 @@ struct DrivesView: View {
                 }
             }
         }
-        .task { c.reload(then: { c.checkUnlisted() }) }
     }
-
 
     func unlistedRow(_ v: URL, _ why: CatalogIO.SkipReason) -> some View {
         HStack(spacing: 10) {
@@ -890,78 +928,99 @@ struct DrivesView: View {
         .background(.primary.opacity(0.05), in: .rect(cornerRadius: 12))
     }
 
+    /// A drive in the left column: click it to see its folders on the right.
     func driveRow(_ d: DriveInfo) -> some View {
         let online = c.connected.contains(d.uuid)
-        return VStack(alignment: .leading, spacing: 6) {
-            Button { withAnimation(.snappy) { if open.contains(d.uuid) { open.remove(d.uuid) } else { open.insert(d.uuid) } } } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: online ? "externaldrive.fill.badge.checkmark" : "externaldrive")
-                        .foregroundStyle(online ? Color.green : Color.secondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(d.name).bold()
-                        Text("\(sizeText(d.bytes)) in \(d.files.formatted()) files"
-                             + (d.capacity > 0 ? " · \(sizeText(d.free)) free of \(sizeText(d.capacity))" : ""))
-                            .font(.caption).foregroundStyle(.secondary)
+        let selected = c.browsing?.uuid == d.uuid
+        return Button { c.browse(d.uuid, "") } label: {
+            HStack(spacing: 10) {
+                Image(systemName: online ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+                    .foregroundStyle(online ? Color.green : Color.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(d.name).bold().lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(online ? "connected" : whenText(d.indexedAt))
+                            .font(.caption2).foregroundStyle(online ? .green : .secondary)
                     }
-                    Spacer()
-                    Text(online ? "connected" : "last seen \(whenText(d.indexedAt))")
-                        .font(.caption).foregroundStyle(online ? .green : .secondary)
-                    FoldChevron(open: open.contains(d.uuid))
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if open.contains(d.uuid) {
-                if d.capacity > 0 {
-                    ProgressView(value: Double(max(d.capacity - d.free, 0)), total: Double(d.capacity))
-                }
-                ForEach(d.folders.prefix(30), id: \.self) { f in
-                    Button { c.browse(d.uuid, f.name == "(top level files)" ? "" : f.name) } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "folder").font(.caption2).foregroundStyle(.secondary)
-                            Text(f.name).font(.caption).lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Text("\(fileCount(f.files)) · \(sizeText(f.bytes))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-                        }
-                        .contentShape(Rectangle())
+                    if d.capacity > 0 {
+                        ProgressView(value: Double(max(d.capacity - d.free, 0)), total: Double(d.capacity))
+                            .controlSize(.mini)
                     }
-                    .buttonStyle(.plain)
-                }
-                if d.folders.count > 30 {
-                    Text("+ \(d.folders.count - 30) more folders").font(.caption2).foregroundStyle(.tertiary)
-                }
-                HStack {
-                    Text("Listed \(whenText(d.indexedAt))\(d.indexedOn.isEmpty ? "" : " on \(d.indexedOn)")")
-                        .font(.caption2).foregroundStyle(.tertiary)
-                    Spacer()
-                    Button("Browse") { c.browse(d.uuid, "") }.glassButton().controlSize(.small)
-                    if online {
-                        Button("Open") { if let v = CatalogIO.mounted(d.uuid) { NSWorkspace.shared.open(v) } }
-                            .glassButton().controlSize(.small)
-                        Button("List again") { c.rescan(d) }.glassButton().controlSize(.small)
-                            .disabled(c.indexing != nil)
-                    }
-                    Button("Don't list") { c.ignore(d) }.glassButton().controlSize(.small)
-                        .help("Forget this drive and don't list it again (you can undo this in Catalog settings).")
+                    Text("\(sizeText(d.capacity - d.free)) used of \(sizeText(d.capacity)) · \(d.files.formatted()) files")
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
             }
+            .padding(.vertical, 7).padding(.horizontal, 8)
+            .background(selected ? Color.accentColor.opacity(0.25) : Color.primary.opacity(0.04), in: .rect(cornerRadius: 10))
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 6).padding(.horizontal, 10)
-        .background(.primary.opacity(0.05), in: .rect(cornerRadius: 12))
+        .buttonStyle(.plain)
+        .contextMenu {
+            if online {
+                Button("Open in Finder") { if let v = CatalogIO.mounted(d.uuid) { NSWorkspace.shared.open(v) } }
+                Button("List again") { c.rescan(d) }.disabled(c.indexing != nil)
+            }
+            Button("Don't list this drive") { c.ignore(d) }
+        }
+        .help("Listed \(whenText(d.indexedAt))\(d.indexedOn.isEmpty ? "" : " on \(d.indexedOn)") · right-click for more")
     }
 
     /// Folder-by-folder view of a drive, from its list — works with the drive unplugged.
     func browser(_ d: DriveInfo, _ path: String) -> some View {
         let online = c.connected.contains(d.uuid)
         let comps = path.split(separator: "/").map(String.init)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: online ? "externaldrive.fill.badge.checkmark" : "externaldrive")
-                    .foregroundStyle(online ? Color.green : Color.secondary)
+        let parent = comps.dropLast().joined(separator: "/")
+        let v = c.folderView
+        let nFolders = (v?.folders.count ?? 0) + (v?.moreFolders ?? 0)
+        let nFiles = (v?.files.count ?? 0) + (v?.moreFiles ?? 0)
+        let bytes = (v?.folders.map(\.bytes).reduce(0, +) ?? 0) + (v?.files.map(\.bytes).reduce(0, +) ?? 0)
+        return VStack(alignment: .leading, spacing: 12) {
+            // Navigation bar: back to where you were, and up one folder.
+            HStack(spacing: 8) {
+                if !c.query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Button { c.closeBrowser() } label: { Label("Search results", systemImage: "chevron.left") }
+                        .glassButton()
+                }
+                if !comps.isEmpty {
+                    Button { c.browse(d.uuid, parent) } label: { Label("Up", systemImage: "arrow.up") }
+                        .glassButton().help("Up to \(comps.count > 1 ? comps[comps.count - 2] : d.name)")
+                }
+                Spacer()
+                if online, let u = c.liveURL(d.uuid, path) {
+                    Button { NSWorkspace.shared.open(u) } label: { Label("Open in Finder", systemImage: "folder") }
+                        .glassButton()
+                }
+                Menu {
+                    if online { Button("List this drive again") { c.rescan(d) }.disabled(c.indexing != nil) }
+                    Button("Don't list this drive") { c.ignore(d); c.closeBrowser() }
+                } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).fixedSize()
+            }
+            Text("Listed \(whenText(d.indexedAt))\(d.indexedOn.isEmpty ? "" : " on \(d.indexedOn)")")
+                .font(.caption2).foregroundStyle(.tertiary)
+
+            // Where you are: the folder you clicked, big, with the drive and path under it.
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Image(systemName: comps.isEmpty ? "externaldrive.fill" : "folder.fill")
+                        .font(.system(size: 30)).foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(comps.last ?? d.name).font(.title2.bold()).lineLimit(2).textSelection(.enabled)
+                        HStack(spacing: 6) {
+                            Image(systemName: online ? "externaldrive.fill.badge.checkmark" : "externaldrive")
+                                .foregroundStyle(online ? Color.green : Color.secondary)
+                            Text(d.name).bold()
+                            Text(online ? "connected" : "not connected · as listed \(whenText(d.indexedAt))")
+                                .foregroundStyle(online ? .green : .secondary)
+                        }
+                        .font(.caption)
+                    }
+                }
+                // Path: every level is clickable.
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
-                        Button(d.name) { c.browse(d.uuid, "") }.buttonStyle(.link).bold()
+                        Button(d.name) { c.browse(d.uuid, "") }.buttonStyle(.link)
                         ForEach(Array(comps.enumerated()), id: \.offset) { i, name in
                             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                             if i == comps.count - 1 {
@@ -971,67 +1030,76 @@ struct DrivesView: View {
                             }
                         }
                     }
+                    .font(.caption)
                 }
-                Spacer()
-                if online, let u = c.liveURL(d.uuid, path) {
-                    Button { NSWorkspace.shared.open(u) } label: { Image(systemName: "folder") }
-                        .glassButton().controlSize(.small).help("Open in Finder")
+                if v != nil {
+                    Text("Inside: \(nFolders) folder\(nFolders == 1 ? "" : "s") · \(fileCount(nFiles)) · \(sizeText(bytes))")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Button { c.closeBrowser() } label: { Image(systemName: "xmark") }
-                    .glassButton().controlSize(.small).help("Close")
             }
-            if !online {
-                Text("Not connected · as listed \(whenText(d.indexedAt))").font(.caption).foregroundStyle(.secondary)
-            }
-            if let v = c.folderView {
-                if v.folders.isEmpty && v.files.isEmpty {
-                    Text("Nothing listed in this folder.").font(.callout).foregroundStyle(.secondary)
-                }
-                ForEach(v.folders) { h in
-                    Button { c.browse(d.uuid, h.path) } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "folder.fill").foregroundStyle(.secondary)
-                            Text(h.name).lineLimit(1).truncationMode(.middle)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassPanel(tint: .accentColor.opacity(0.18), cornerRadius: 20)
+
+            // Contents, as one list.
+            VStack(alignment: .leading, spacing: 0) {
+                if let v {
+                    if v.folders.isEmpty && v.files.isEmpty {
+                        Text("Nothing listed in this folder.").font(.callout).foregroundStyle(.secondary).padding(12)
+                    }
+                    ForEach(v.folders.indices, id: \.self) { i in
+                        let h = v.folders[i]
+                        Button { c.browse(d.uuid, h.path) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "folder.fill").foregroundStyle(.tint)
+                                Text(h.name).lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Text("\(fileCount(h.files)) · \(sizeText(h.bytes))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 8).padding(.horizontal, 12)
+                            .background(i % 2 == 0 ? Color.primary.opacity(0.04) : Color.clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if v.moreFolders > 0 {
+                        Text("+ \(v.moreFolders) more folders — search to find one.").font(.caption2).foregroundStyle(.tertiary).padding(12)
+                    }
+                    if !v.folders.isEmpty && !v.files.isEmpty { Divider().padding(.vertical, 4) }
+                    ForEach(v.files.indices, id: \.self) { i in
+                        let h = v.files[i]
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc").foregroundStyle(.secondary)
+                            Text(h.name).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                             Spacer()
-                            Text("\(fileCount(h.files)) · \(sizeText(h.bytes))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                            if let t = h.mtime {
+                                Text(t.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.tertiary)
+                            }
+                            Text(sizeText(h.bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            if let s = c.sheet(for: h, sheetFolder: m.sheetFolder) {
+                                Button { NSWorkspace.shared.open(s) } label: { Image(systemName: "photo.on.rectangle") }
+                                    .glassButton().controlSize(.small).help("Contact sheet")
+                            }
+                            if online, let u = c.liveURL(h.uuid, h.path) {
+                                Button { revealInFinder(u.path) } label: { Image(systemName: "magnifyingglass") }
+                                    .glassButton().controlSize(.small).help("Show in Finder")
+                            }
                         }
-                        .contentShape(Rectangle())
+                        .padding(.vertical, 6).padding(.horizontal, 12)
+                        .background(i % 2 == 0 ? Color.primary.opacity(0.04) : Color.clear)
                     }
-                    .buttonStyle(.plain)
-                }
-                if v.moreFolders > 0 {
-                    Text("+ \(v.moreFolders) more folders — search to find one.").font(.caption2).foregroundStyle(.tertiary)
-                }
-                ForEach(v.files) { h in
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc").foregroundStyle(.secondary)
-                        Text(h.name).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                        Spacer()
-                        if let t = h.mtime {
-                            Text(t.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.tertiary)
-                        }
-                        Text(sizeText(h.bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        if let s = c.sheet(for: h, sheetFolder: m.sheetFolder) {
-                            Button { NSWorkspace.shared.open(s) } label: { Image(systemName: "photo.on.rectangle") }
-                                .glassButton().controlSize(.small).help("Contact sheet")
-                        }
-                        if online, let u = c.liveURL(h.uuid, h.path) {
-                            Button { revealInFinder(u.path) } label: { Image(systemName: "magnifyingglass") }
-                                .glassButton().controlSize(.small).help("Show in Finder")
-                        }
+                    if v.moreFiles > 0 {
+                        Text("+ \(v.moreFiles) more files — search to find one.").font(.caption2).foregroundStyle(.tertiary).padding(12)
                     }
+                } else {
+                    ProgressView().controlSize(.small).padding(12)
                 }
-                if v.moreFiles > 0 {
-                    Text("+ \(v.moreFiles) more files — search to find one.").font(.caption2).foregroundStyle(.tertiary)
-                }
-            } else {
-                ProgressView().controlSize(.small)
             }
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassPanel(tint: nil, cornerRadius: 18)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassPanel(tint: nil, cornerRadius: 18)
     }
 
     func results(_ d: DriveInfo, _ hs: [CatalogHit]) -> some View {

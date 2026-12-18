@@ -1,0 +1,23 @@
+# Compile check on every push: catches build errors before anyone pulls and runs ./build.sh.
+name: Build
+on:
+  push:
+    branches: [main]
+    paths: ["Sources/**", "build.sh", "make-app.sh", ".github/workflows/build.yml"]
+  pull_request:
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the newest Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -v -i beta | sort -V | tail -1)
+          [ -n "$XC" ] && sudo xcode-select -s "$XC"
+          xcodebuild -version
+      - name: Compile (same file list as make-app.sh)
+        run: |
+          SOURCES=$(sed -n 's/^SOURCES=(\(.*\))$/\1/p' make-app.sh)
+          swiftc -parse-as-library -target arm64-apple-macos14.0 $SOURCES -o /tmp/DayOffload
+      - name: xxHash test vectors
+        run: ./Tests/run.sh

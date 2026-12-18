@@ -1287,14 +1287,17 @@ struct ContentView: View {
             }
             .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 12)
 
+        if m.mode == .drives {
+            // Two columns, each scrolling on its own (see DrivesView).
+            GlassGroup { DrivesView(m: m) }
+                .padding(.horizontal, 20)
+        } else {
         ScrollView {
         GlassGroup {
             VStack(alignment: .leading, spacing: 14) {
 
                 if m.mode == .compare {
                     CompareView(m: m)
-                } else if m.mode == .drives {
-                    DrivesView(m: m)
                 } else {
 
                 if m.arrived != nil { ArrivalNote(m: m) }
@@ -1419,7 +1422,10 @@ struct ContentView: View {
         }
         .scrollIndicators(.automatic)
         }
-        .frame(width: 600)
+        }
+        // The Drives tab is two columns, so the window widens for it.
+        .frame(width: m.mode == .drives ? 1080 : 600)
+        .animation(.snappy, value: m.mode)
         .frame(minHeight: 420, idealHeight: 820)
         .background(Backdrop())
         .task { if !m.isDemo { updates.start(); SheetUploader.shared.start(); DriveCatalog.shared.start(); CatalogSync.shared.start() } }
@@ -1584,7 +1590,7 @@ struct DayOffloadApp: App {
     var body: some Scene {
         WindowGroup("Day Offload") { ContentView() }
             .windowStyle(.hiddenTitleBar)
-            .windowResizability(.contentMinSize)
+            .windowResizability(.contentSize)
             .defaultSize(width: 600, height: 820)
     }
 }
