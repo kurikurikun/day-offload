@@ -972,9 +972,13 @@ struct DrivesView: View {
         let comps = path.split(separator: "/").map(String.init)
         let parent = comps.dropLast().joined(separator: "/")
         let v = c.folderView
-        let nFolders = (v?.folders.count ?? 0) + (v?.moreFolders ?? 0)
-        let nFiles = (v?.files.count ?? 0) + (v?.moreFiles ?? 0)
-        let bytes = (v?.folders.map(\.bytes).reduce(0, +) ?? 0) + (v?.files.map(\.bytes).reduce(0, +) ?? 0)
+        let folderCount: Int = v?.folders.count ?? 0
+        let fileRows: Int = v?.files.count ?? 0
+        let nFolders: Int = folderCount + (v?.moreFolders ?? 0)
+        let nFiles: Int = fileRows + (v?.moreFiles ?? 0)
+        var bytes: Int64 = 0
+        for h in v?.folders ?? [] { bytes += h.bytes }
+        for h in v?.files ?? [] { bytes += h.bytes }
         return VStack(alignment: .leading, spacing: 12) {
             // Navigation bar: back to where you were, and up one folder.
             HStack(spacing: 8) {
