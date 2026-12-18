@@ -488,10 +488,26 @@ final class DriveCatalog: ObservableObject {
     }
 
     /// At launch: list plugged-in drives that are new, or weren't listed in the last hour.
+    private var staleTimer: Timer?
+
+    /// Drives that stay plugged in get no mount event: every 30 min, list again any connected
+    /// drive whose list is more than 3 h old (or whose listing was cut short).
+    func relistStale() {
+        guard auto, indexing == nil else { return }
+        refreshConnected()
+        for d in drives where d.ignored != true && connected.contains(d.uuid)
+            && Date().timeIntervalSince(d.indexedAt) > 3 * 3600 {
+            if let v = CatalogIO.mounted(d.uuid), !waiting.contains(v) { enqueue(v, force: true) }
+        }
+    }
+
     func start() {
         guard !started else { return }
         started = true
         EjectWatch.shared.start()
+        staleTimer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { _ in
+            Task { @MainActor in DriveCatalog.shared.relistStale() }
+        }
         reload()
         guard auto else { return }
         let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
@@ -508,7 +524,16 @@ final class DriveCatalog: ObservableObject {
 
     func mounted(_ vol: URL) {
         refreshConnected()
-        if auto { enqueue(vol) }
+        guard auto else { return }
+        // Read the catalog folder fresh: a drive listed on another Mac (or before this window
+        // loaded the catalog) still counts as known, so it's listed again, not second-guessed.
+        let f = folder
+        Task {
+            let all = await Task.detached { CatalogIO.loadAll(in: f) }.value
+            let k = volumeID(vol).flatMap { id in all.first { $0.uuid == id } }
+            if k?.ignored == true { return }
+            self.enqueue(vol, force: k != nil)
+        }
     }
 
     func unmounted(_ vol: URL?) {
@@ -717,8 +742,8 @@ final class DriveCatalog: ObservableObject {
 func sizeText(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
 
 func whenText(_ d: Date) -> String {
-    let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .none
-    if Calendar.current.isDateInToday(d) { return "today" }
+    let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .short
+    if Calendar.current.isDateInToday(d) { f.dateStyle = .none; return "today \(f.string(from: d))" }
     return f.string(from: d)
 }
 

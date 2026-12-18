@@ -30,6 +30,8 @@ enum AppInfo {
     /// Single source of truth for the version (make-app.sh reads it).
     static let version = "1.9"
     static let repo = "https://github.com/kurikurikun/day-offload"
+    /// Commit a ./build.sh dev build was made from (nil for releases), shown next to the version.
+    static let devBuild: String? = (Bundle.main.object(forInfoDictionaryKey: "DODevBuild") as? String).flatMap { $0.isEmpty ? nil : $0 }
 }
 
 // MARK: - Card detection
@@ -1445,7 +1447,8 @@ struct ContentView: View {
                 Text("Day Offload").font(.title.bold())
                 HStack(spacing: 6) {
                     Text("Copy only the shoot days you choose").font(.callout).foregroundStyle(.secondary)
-                    Link("v\(AppInfo.version)", destination: URL(string: AppInfo.repo)!)
+                    Link("v\(AppInfo.version)" + (AppInfo.devBuild.map { " · dev \($0)" } ?? ""), destination: URL(string: AppInfo.repo)!)
+                        .help(AppInfo.devBuild.map { "Dev build from commit \($0) (./build.sh)" } ?? "Release build")
                         .font(.caption).foregroundStyle(.tertiary)
                 }
             }
