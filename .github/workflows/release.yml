@@ -1,0 +1,116 @@
+# Release Day Offload from GitHub — no particular Mac needed.
+#
+# Run it from the repo's Actions tab → "Release" → Run workflow, with a version (e.g. 1.10)
+# and a line on what changed. It sets the version, builds the universal app with
+# make-app.sh (tests, Developer ID signing, Apple notarization, Gatekeeper gate),
+# tags vX.Y and publishes the GitHub Release with DayOffload-X.Y.zip and DayOffload.zip
+# (the in-app "update now" and move-ment.co/day-offload both use releases/latest).
+#
+# Repository secrets (Settings → Secrets and variables → Actions):
+#   DEVELOPER_ID_P12           the "Developer ID Application" certificate + private key,
+#                              exported from Keychain Access as .p12, then base64-encoded
+#   DEVELOPER_ID_P12_PASSWORD  the password chosen when exporting it
+#   and for notarization EITHER an App Store Connect API key:
+#   NOTARY_API_KEY             contents of the AuthKey_XXXX.p8 file
+#   NOTARY_API_KEY_ID          its Key ID
+#   NOTARY_API_ISSUER_ID       the Issuer ID shown above the keys
+#   OR an Apple ID with an app-specific password:
+#   NOTARY_APPLE_ID            the Apple ID of the developer account
+#   NOTARY_APP_PASSWORD        an app-specific password from account.apple.com
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version number, e.g. 1.10"
+        required: true
+      notes:
+        description: "What changed (shown on the release page)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: macos-15
+    env:
+      VERSION: ${{ inputs.version }}
+      NOTES: ${{ inputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the version number
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::Version must look like 1.10"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION already exists. Pick a new version number."; exit 1
+          fi
+
+      - name: Set up a temporary keychain with the signing certificate and notary login
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          API_KEY: ${{ secrets.NOTARY_API_KEY }}
+          API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          API_ISSUER: ${{ secrets.NOTARY_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          APP_PASSWORD: ${{ secrets.NOTARY_APP_PASSWORD }}
+        run: |
+          [ -n "$P12" ] || { echo "::error::Secret DEVELOPER_ID_P12 is missing."; exit 1; }
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KCPW="$(uuidgen)"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          security default-keychain -s "$KC"
+          security list-keychains -d user -s "$KC"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+          security find-identity -v -p codesigning "$KC" | grep -q "Developer ID Application" \
+            || { echo "::error::The .p12 has no Developer ID Application identity."; exit 1; }
+          if [ -n "$API_KEY" ]; then
+            printf '%s' "$API_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+            xcrun notarytool store-credentials day-offload-ci --key "$RUNNER_TEMP/AuthKey.p8" \
+              --key-id "$API_KEY_ID" --issuer "$API_ISSUER" --keychain "$KC"
+            rm -f "$RUNNER_TEMP/AuthKey.p8"
+          elif [ -n "$APPLE_ID" ]; then
+            xcrun notarytool store-credentials day-offload-ci --apple-id "$APPLE_ID" \
+              --team-id PNDN4CQY5T --password "$APP_PASSWORD" --keychain "$KC"
+          else
+            echo "::error::Add notarization secrets (NOTARY_API_KEY… or NOTARY_APPLE_ID + NOTARY_APP_PASSWORD)."; exit 1
+          fi
+
+      - name: Set the version
+        run: |
+          sed -i '' "s/static let version = \"[^\"]*\"/static let version = \"$VERSION\"/" Sources/DayOffload.swift
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || git commit -q -am "Version $VERSION"
+
+      - name: Build, sign and notarize (make-app.sh)
+        run: NOTARY_PROFILE=day-offload-ci ./make-app.sh
+
+      - name: Tag and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git push -q origin HEAD:main
+          git tag "v$VERSION"
+          git push -q origin "v$VERSION"
+          gh release create "v$VERSION" "build/DayOffload-$VERSION.zip" build/DayOffload.zip \
+            --title "v$VERSION" \
+            --notes "$NOTES
+
+          macOS 14 or later · Apple Silicon & Intel · notarized by Apple. Unzip, drag **Day Offload.app** to Applications, open."
+
+      - name: Remove the temporary keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true

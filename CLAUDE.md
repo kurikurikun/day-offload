@@ -12,7 +12,9 @@ Mac app: offload only chosen shoot days from a camera card (never the whole card
 
 ## Release
 
-On the Mac with the Developer ID cert (Chris's M1 Mac mini), one command:
+From GitHub (no particular Mac): Actions tab → **Release** → Run workflow (version + notes). `.github/workflows/release.yml` imports the Developer ID .p12 and notary credentials from repo secrets into a temp keychain on a macos-15 runner, sets the version, runs `make-app.sh` (`NOTARY_PROFILE=day-offload-ci`), pushes the version commit, tags and publishes the release. Secrets: `DEVELOPER_ID_P12` (base64), `DEVELOPER_ID_P12_PASSWORD`, and either `NOTARY_API_KEY`/`NOTARY_API_KEY_ID`/`NOTARY_API_ISSUER_ID` or `NOTARY_APPLE_ID`/`NOTARY_APP_PASSWORD`. Never put these in the repo or in chat.
+
+Locally (the older way): On the Mac with the Developer ID cert (Chris's M1 Mac mini), one command:
 `./release.sh 1.1 "what changed"` — pulls, sets `AppInfo.version`, commits, runs `make-app.sh` (notarize + Gatekeeper gate), tags `vX.Y`, and publishes a GitHub Release with BOTH `DayOffload-X.Y.zip` and `DayOffload.zip` (move-ment.co/day-offload downloads `releases/latest/download/DayOffload.zip`). Needs the GitHub CLI once: `brew install gh && gh auth login`. v1.0 was published by AirDropping the zip to another Mac because gh wasn't installed yet.
 
 ## Architecture (Sources/)
