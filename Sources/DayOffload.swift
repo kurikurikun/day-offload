@@ -28,7 +28,7 @@ func prettyDay(_ iso: String) -> String {
 
 enum AppInfo {
     /// Single source of truth for the version (make-app.sh reads it).
-    static let version = "1.10"
+    static let version = "1.11"
     static let repo = "https://github.com/kurikurikun/day-offload"
     /// Commit a ./build.sh dev build was made from (nil for releases), shown next to the version.
     static let devBuild: String? = (Bundle.main.object(forInfoDictionaryKey: "DODevBuild") as? String).flatMap { $0.isEmpty ? nil : $0 }
